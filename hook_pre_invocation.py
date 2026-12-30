@@ -11,6 +11,9 @@ import os
 import json
 import re
 import subprocess
+import tempfile
+import time
+from datetime import datetime, timezone
 
 # Add orchestrator directory to python path
 ORCH_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -85,6 +88,189 @@ def get_latest_user_prompt(transcript_path: str) -> str:
     return ""
 
 
+KV_GUARD_STATE_PATH = os.path.expanduser("~/.cache/agy/kv_guard_state.json")
+KV_COLD_CTX_THRESHOLD = 150_000
+KV_COLD_IDLE_SECONDS = 300.0
+KV_MODEL_SWITCH_CTX_THRESHOLD = 100_000
+KV_GRACE_SECONDS = 120.0
+_MODEL_ID_RE = re.compile(r"^[a-z0-9.\-]+$")
+
+
+def _parse_iso_ts(raw_ts: str):
+    if not raw_ts or not isinstance(raw_ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def read_last_model_state(transcript_path: str):
+    """Return latest PLANNER_RESPONSE token/time/model metadata from transcript tail."""
+    if not transcript_path or not os.path.exists(transcript_path):
+        return None
+    try:
+        file_size = os.path.getsize(transcript_path)
+        for tail_bytes in (262144, 1_048_576):
+            for line in reversed(read_transcript_tail_lines(transcript_path, tail_bytes=tail_bytes)):
+                if '"PLANNER_RESPONSE"' not in line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(data, dict) or data.get("type") != "PLANNER_RESPONSE":
+                    continue
+                inp = data.get("input_tokens")
+                cr = data.get("cache_read_tokens")
+                if inp is None or cr is None:
+                    continue
+                return {
+                    "step_index": int(data.get("step_index") or 0),
+                    "input_tokens": int(inp),
+                    "cache_read_tokens": int(cr),
+                    "model": str(data.get("model") or "").strip().lower(),
+                    "ts": _parse_iso_ts(data.get("created_at", "")),
+                }
+            if file_size <= tail_bytes:
+                break
+    except Exception:
+        pass
+    return None
+
+
+def _check_kv_guard(
+    payload: dict,
+    transcript_path: str,
+    user_prompt: str,
+    state_path: str = KV_GUARD_STATE_PATH,
+    now_ts=None,
+):
+    """
+    Zero-token PreInvocation guard: blocks cold huge resumes (>=150k ctx & >=5m idle)
+    and huge mid-session model switches (>=100k ctx) once before calling the model.
+    Re-sending within KV_GRACE_SECONDS lets the turn proceed normally.
+    """
+    if os.getenv("AGY_KV_GUARD", "1") == "0":
+        return None
+    prompt_l = (user_prompt or "").strip().lower()
+    if (
+        not prompt_l
+        or prompt_l.startswith("/compact")
+        or "[nocacheguard]" in prompt_l
+        or "skip compact" in prompt_l
+    ):
+        return None
+
+    last = read_last_model_state(transcript_path)
+    if not last:
+        return None
+
+    now = float(now_ts if now_ts is not None else time.time())
+    prev_ctx = last["input_tokens"] + last["cache_read_tokens"]
+    idle_s = (now - last["ts"]) if last["ts"] is not None else 0.0
+    cur_model = str(payload.get("modelName") or "").strip().lower()
+    prev_model = last["model"]
+
+    reason = None
+    msg = ""
+    if prev_ctx >= KV_COLD_CTX_THRESHOLD and idle_s >= KV_COLD_IDLE_SECONDS:
+        reason = "cold_resume"
+        mins = int(idle_s // 60)
+        msg = (
+            f"[KV-Cache Guard — 0 tokens sent] This thread has ~{prev_ctx // 1000}k tokens "
+            f"and has been idle {mins}m (>=5m TTL cliff). Sending now will likely re-prefill "
+            f"cold at 1.0x. Run `/compact`, or run `agy-handover --launch` in a terminal "
+            f"(0 quota) — or re-send within 2m to proceed anyway (or include [nocacheguard])."
+        )
+    elif (
+        prev_ctx >= KV_MODEL_SWITCH_CTX_THRESHOLD
+        and cur_model
+        and prev_model
+        and _MODEL_ID_RE.match(cur_model)
+        and _MODEL_ID_RE.match(prev_model)
+        and cur_model != prev_model
+    ):
+        reason = "model_switch"
+        msg = (
+            f"[KV-Cache Guard — 0 tokens sent] Switching model ({prev_model} -> {cur_model}) "
+            f"inside a ~{prev_ctx // 1000}k-token thread wipes KV-cache reuse. Use a subagent "
+            f"or fresh chat instead — or re-send within 2m to proceed anyway (or include [nocacheguard])."
+        )
+
+    if not reason:
+        return None
+
+    conv_key = str(payload.get("conversationId") or transcript_path)
+    state = {}
+    try:
+        if os.path.exists(state_path):
+            with open(state_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    state = loaded
+    except Exception:
+        state = {}
+
+    def _safe_ts(val) -> float:
+        try:
+            return float(val or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    entry = state.get(conv_key)
+    if (
+        isinstance(entry, dict)
+        and entry.get("step_index") == last["step_index"]
+        and entry.get("reason") == reason
+        and (now - _safe_ts(entry.get("warned_at"))) <= KV_GRACE_SECONDS
+    ):
+        return None
+
+    state[conv_key] = {
+        "step_index": last["step_index"],
+        "reason": reason,
+        "warned_at": now,
+    }
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(state_path)), exist_ok=True)
+        # Keep state file tiny and resilient to malformed entries
+        clean_state = {k: v for k, v in state.items() if isinstance(v, dict)}
+        if len(clean_state) > 200:
+            newest = sorted(
+                clean_state.items(),
+                key=lambda kv: _safe_ts(kv[1].get("warned_at")),
+                reverse=True,
+            )[:100]
+            clean_state = dict(newest)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(state_path)), prefix=".kv_guard_")
+        handed_off = False
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                handed_off = True
+                json.dump(clean_state, f)
+            os.replace(tmp, state_path)
+        except Exception:
+            if not handed_off:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except Exception:
+        pass
+
+    return {
+        "injectSteps": [{"errorMessage": {"userMessage": msg}}],
+        "terminationBehavior": "terminate",
+    }
+
+
 def main():
     try:
         raw_input = sys.stdin.read()
@@ -116,9 +302,17 @@ def main():
         else os.getcwd()
     )
 
-    user_prompt = get_latest_user_prompt(transcript_path)
+    user_prompt = payload.get("lastUserInput").strip() if isinstance(payload.get("lastUserInput"), str) else ""
+    if not user_prompt:
+        user_prompt = get_latest_user_prompt(transcript_path)
     if not user_prompt:
         print(json.dumps({"injectSteps": []}))
+        return
+
+    # Phase 0: Zero-token KV-cache cold-resume / model-switch guard (before daemon/model call)
+    guard_resp = _check_kv_guard(payload, transcript_path, user_prompt)
+    if guard_resp is not None:
+        print(json.dumps(guard_resp))
         return
 
     try:

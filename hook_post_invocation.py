@@ -82,6 +82,16 @@ def main():
         else os.getcwd()
     )
 
+    try:
+        # Record real provider KV-cache hit/miss/drop telemetry from transcript.jsonl
+        from post_turn_hook import record_real_kv_telemetry
+        record_real_kv_telemetry(
+            transcript_path=transcript_path,
+            conversation_id=payload.get("conversationId"),
+        )
+    except Exception:
+        pass
+
     user_prompt, actions = inspect_recent_transcript(transcript_path)
     if not user_prompt:
         print("{}")

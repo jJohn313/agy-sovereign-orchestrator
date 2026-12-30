@@ -817,7 +817,7 @@ def main():
         return
 
     subcmd = args[0]
-    if subcmd in ("select", "-s", "--select", "list", "ls", "--list", "rename", "title", "prune", "idea", "ideas") and os.access(tui_bin, os.X_OK):
+    if subcmd in ("select", "-s", "--select", "list", "ls", "--list", "rename", "title", "prune", "idea", "ideas", "handover") and os.access(tui_bin, os.X_OK):
         os.execv(tui_bin, [tui_bin] + args)
         return
     if subcmd in ("select", "-s", "--select", "list", "ls", "--list", "rename", "title", "auto-titles", "titles") and os.path.exists(manager_path):

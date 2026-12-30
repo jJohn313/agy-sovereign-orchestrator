@@ -534,3 +534,157 @@ class PostTurnHook:
             logger.debug("Episodic fix extraction skipped: %s", e)
 
         return result
+
+
+def record_real_kv_telemetry(
+    transcript_path: str,
+    conversation_id: Optional[str] = None,
+    db_path: str = WORKSPACES_DB_PATH,
+) -> Optional[Dict[str, Any]]:
+    """
+    Parse recent PLANNER_RESPONSE records from AGY's transcript.jsonl and log
+    every unrecorded transition into kv_cache_events (idempotent via UNIQUE).
+    Returns the latest transition record, or None if none were found.
+    """
+    if not transcript_path or not os.path.exists(transcript_path):
+        return None
+
+    from hook_pre_invocation import _parse_iso_ts, read_transcript_tail_lines
+
+    responses = []
+    file_size = 0
+    was_truncated = False
+    try:
+        file_size = os.path.getsize(transcript_path)
+        for tail_bytes in (262144, 1_048_576):
+            was_truncated = file_size > tail_bytes
+            responses = []
+            for line in read_transcript_tail_lines(transcript_path, tail_bytes=tail_bytes):
+                if '"PLANNER_RESPONSE"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(d, dict) or d.get("type") != "PLANNER_RESPONSE":
+                    continue
+                inp = d.get("input_tokens")
+                cr = d.get("cache_read_tokens")
+                if inp is None or cr is None:
+                    continue
+                responses.append({
+                    "step_index": int(d.get("step_index") or 0),
+                    "model": str(d.get("model") or "").strip().lower(),
+                    "input_tokens": int(inp),
+                    "cache_read_tokens": int(cr),
+                    "ts": _parse_iso_ts(d.get("created_at", "")),
+                })
+            if len(responses) >= 2 or file_size <= tail_bytes:
+                break
+    except Exception:
+        return None
+
+    if not responses:
+        return None
+
+    conv_id = str(conversation_id or os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(transcript_path)))))
+    records = []
+    for idx, cur in enumerate(responses):
+        prev = responses[idx - 1] if idx > 0 else None
+        idle_s = (cur["ts"] - prev["ts"]) if (prev and cur["ts"] is not None and prev["ts"] is not None) else 0.0
+        prev_cr = prev["cache_read_tokens"] if prev else 0
+        prev_model = prev["model"] if prev else ""
+        cur_prompt = cur["input_tokens"] + cur["cache_read_tokens"]
+        prev_prompt = (prev["input_tokens"] + prev["cache_read_tokens"]) if prev else 0
+
+        if prev is None:
+            event, cause = "first_turn", "session_start"
+        elif cur["cache_read_tokens"] == 0:
+            event = "cold_miss"
+        elif prev_cr > 0 and cur["cache_read_tokens"] < prev_cr - 2000:
+            event = "drop"
+        else:
+            event, cause = "hit", "steady"
+
+        if event in ("cold_miss", "drop"):
+            if prev_model and cur["model"] and prev_model != cur["model"]:
+                cause = "model_switch"
+            elif prev_prompt > 0 and cur_prompt < prev_prompt * 0.85:
+                cause = "compact_or_shrink"
+            elif idle_s >= 300.0:
+                cause = "ttl_5m"
+            elif cur["cache_read_tokens"] >= 10_000:
+                cause = "prefix_floor"
+            elif prev_cr == 0:
+                cause = "no_prefix_cache"
+            elif idle_s < 60.0:
+                cause = "replica_hop"
+            else:
+                cause = "idle_evict"
+
+        records.append({
+            "conversation_id": conv_id,
+            "step_index": cur["step_index"],
+            "model": cur["model"],
+            "prev_model": prev_model,
+            "idle_s": round(max(0.0, idle_s), 2),
+            "input_tokens": cur["input_tokens"],
+            "cache_read_tokens": cur["cache_read_tokens"],
+            "prev_cache_read_tokens": prev_cr,
+            "event": event,
+            "cause": cause,
+            "created_at": cur["ts"] if cur["ts"] is not None else time.time(),
+        })
+
+    # When reading a truncated tail, responses[0] is not truly session_start.
+    if was_truncated and len(records) > 1:
+        records = records[1:]
+
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            with conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS kv_cache_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        conversation_id TEXT NOT NULL,
+                        step_index INTEGER NOT NULL,
+                        model TEXT,
+                        prev_model TEXT,
+                        idle_s REAL,
+                        input_tokens INTEGER,
+                        cache_read_tokens INTEGER,
+                        prev_cache_read_tokens INTEGER,
+                        event TEXT,
+                        cause TEXT,
+                        created_at REAL,
+                        UNIQUE(conversation_id, step_index)
+                    );
+                """)
+                conn.executemany("""
+                    INSERT OR IGNORE INTO kv_cache_events (
+                        conversation_id, step_index, model, prev_model, idle_s,
+                        input_tokens, cache_read_tokens, prev_cache_read_tokens,
+                        event, cause, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, [
+                    (
+                        r["conversation_id"],
+                        r["step_index"],
+                        r["model"],
+                        r["prev_model"],
+                        r["idle_s"],
+                        r["input_tokens"],
+                        r["cache_read_tokens"],
+                        r["prev_cache_read_tokens"],
+                        r["event"],
+                        r["cause"],
+                        r["created_at"],
+                    )
+                    for r in records
+                ])
+    except Exception as e:
+        logger.warning("Failed to record real KV cache event: %s", e)
+
+    return records[-1]

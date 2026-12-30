@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10+-brightgreen.svg)](https://python.org)
-[![Tests: 73 Passing](https://img.shields.io/badge/Tests-73%20passing-success.svg)](#verification--test-suite)
+[![Tests: 91 Passing](https://img.shields.io/badge/Tests-91%20passing-success.svg)](#verification--test-suite)
 [![Architecture: System--1%20UDS](https://img.shields.io/badge/Architecture-System--1%20UDS-orange.svg)](#architecture-overview)
 
 Local-first System-1 gating, hybrid retrieval, skill routing, KV-cache stabilization, and tool-safety layer for the **Antigravity (`agy`) CLI**.
@@ -93,6 +93,15 @@ flowchart TD
 - `agy exec -` forwards piped/headless prompts directly to the underlying `agy` binary with workspace-aware project tagging.
 - Away detection checks semantic intent, `$XDG_RUNTIME_DIR/headless_away_mode` (or uid-owned `/tmp/headless_away_mode`), Hyprland DPMS state, and SSH env vars; uses `~/1_Projects/agy-voice-hub` if present for isolated Discord threads.
 
+### 8. KV-Cache Guard, Real Telemetry & Zero-Quota Handover (`hook_pre_invocation.py`, `post_turn_hook.py`, `agy_handover.py`)
+- **Zero-token PreInvocation guard:** checks the latest `PLANNER_RESPONSE` (256 KiB tail with 1 MiB fallback) and terminates before calling the frontier model (`terminationBehavior: terminate`) on cold huge resumes (`>=150k` ctx & `>=5m` idle) or mid-session model switches (`>=100k` ctx). Re-sending within `120s` proceeds; bypass anytime with `[nocacheguard]`, `skip compact`, or `AGY_KV_GUARD=0`.
+- **Real provider KV telemetry:** `hook_post_invocation.py` calls `post_turn_hook.record_real_kv_telemetry()` to log every unrecorded `PLANNER_RESPONSE` transition (including the opening step of multi-tool turns) into SQLite `kv_cache_events` (`UNIQUE(conversation_id, step_index)`), classifying `hit`/`first_turn`/`cold_miss`/`drop` and causes (`ttl_5m`, `model_switch`, `compact_or_shrink`, `prefix_floor`, `no_prefix_cache`, `replica_hop`, `idle_evict`).
+- **Zero-quota handover (`agy-handover`):** streams `transcript.jsonl` (hydrating truncated prompts/tail responses from `transcript_full.jsonl`), strips tool dumps/thinking/noise, redacts secrets *before* truncation, and summarizes via Moonveil `ornith-1.5-9b` (`127.0.0.1:11435` over base64 SSH, rolling chunks for huge chats) with a deterministic no-LLM fallback. Saves briefs `0600` inside `0700` `~/.cache/agy/handovers/`.
+  - `agy-handover --list` — list recent chats with idle time, context size, and KB
+  - `agy-handover --launch` — summarize latest chat and open a fresh `agy-bin` session
+  - `agy-handover --id <prefix> --launch` — hand over a specific chat (also bound to `H` in `agy-tui` and `agy handover ...`)
+  - `agy-handover --id <prefix> --no-llm --dry-run` — preview deterministic digest without calling Ornith or saving
+
 ---
 
 ## Module Layout
@@ -102,9 +111,10 @@ flowchart TD
 | `daemon.py` | UDS daemon, framed IPC, Ornith-primary / DeBERTa-fallback `pre_turn`, `compare_memory`, `DaemonClient` |
 | `ornith_client.py` | Primary self-hosted Ornith-1.5-9B client (Moonveil `:11434`, non-thinking JSON, cooldown circuit breaker) |
 | `local_decision_engine.py` | Fallback DeBERTa-v3-large NLI engine, VRAM lifecycle, `ORCH_GATE_MODE=lite` |
-| `hook_pre_invocation.py` | AGY PreInvocation hook (silent on zero signal, transcript tail-read, away detection) |
-| `hook_post_invocation.py` | AGY PostInvocation hook (durable write gate, change detection trigger) |
-| `post_turn_hook.py` | Dual-mode reindexing, SQLite telemetry, Memory Janitor, fix extraction |
+| `hook_pre_invocation.py` | AGY PreInvocation hook (KV-cache guard, silent on zero signal, transcript tail-read, away detection) |
+| `hook_post_invocation.py` | AGY PostInvocation hook (real KV telemetry, durable write gate, change detection trigger) |
+| `post_turn_hook.py` | Dual-mode reindexing, SQLite telemetry (`kv_cache_events`), Memory Janitor, fix extraction |
+| `agy_handover.py` | Zero-quota conversation handover CLI via Moonveil Ornith (rolling chunks + deterministic fallback) |
 | `orchestrator.py` | Standalone 4-phase loop, prefix stabilizer, append-only tools, `max_steps=25` |
 | `skill_router.py` | FastEmbed `SKILL.md` + NLI confirm-first playbook router |
 | `retrieval.py` | Hybrid `sqlite-vec` + FTS5 BM25 + RRF + Vector MMR, shared Mem0/embedder helpers |
@@ -135,7 +145,7 @@ cd agy-sovereign-orchestrator
 `install.sh`:
 1. Copies modules and tests to `~/.config/agy/orchestrator/` (and creates `~/.config/agy/env` mode `0600` if absent).
 2. Provisions `~/.config/agy/orchestrator/.venv` (`uv` if available, else `python3 -m venv`) and installs `requirements.txt` (`numpy`, `sqlite-vec`, `fastembed`, `mem0ai`, `qdrant-client`, `torch`, `transformers`).
-3. Installs `~/.local/bin/agy` without clobbering an existing binary (backs it up to `agy-bin`).
+3. Installs `~/.local/bin/agy` without clobbering an existing binary (backs it up to `agy-bin`) and symlinks `~/.local/bin/agy-handover` → `~/.config/agy/orchestrator/agy_handover.py`.
 4. Merges `sovereign-orchestrator` non-destructively into `~/.gemini/config/hooks.json` (with `.bak` backup) and symlinks `~/.gemini/antigravity-cli/hooks.json`.
 5. Runs the unit test suite and exits non-zero on failure.
 
@@ -143,13 +153,13 @@ cd agy-sovereign-orchestrator
 
 ## Verification & Test Suite
 
-All **73 tests** across 13 suites run isolated (no live daemon, Mem0, `thejevai.com`, or HuggingFace downloads required):
+All **91 tests** across 15 suites run isolated (no live daemon, Mem0, `thejevai.com`, Moonveil SSH, or HuggingFace downloads required):
 
 ```bash
 ~/.config/agy/orchestrator/.venv/bin/python3 -m unittest discover -s tests/ -v
 ```
 
-Suites: `test_audit_regressions.py`, `test_bash_guard.py`, `test_deberta_lifecycle.py`, `test_frontier_calibration.py`, `test_historical_compaction.py`, `test_hybrid_code_search.py`, `test_localization_scout.py`, `test_orchestrator.py`, `test_prefix_cache_telemetry.py`, `test_repo_intel.py`, `test_retrieval.py`, `test_schema_minifier.py`, `test_sovereign_upgrade.py`.
+Suites: `test_agy_handover.py`, `test_audit_regressions.py`, `test_bash_guard.py`, `test_deberta_lifecycle.py`, `test_frontier_calibration.py`, `test_historical_compaction.py`, `test_hybrid_code_search.py`, `test_kv_guard.py`, `test_localization_scout.py`, `test_orchestrator.py`, `test_prefix_cache_telemetry.py`, `test_repo_intel.py`, `test_retrieval.py`, `test_schema_minifier.py`, `test_sovereign_upgrade.py`.
 
 ---
 
@@ -177,6 +187,14 @@ NLI_MODEL_NAME="cross-encoder/nli-deberta-v3-large"
 
 # Daemon idle exit timeout in seconds (default: 20)
 # AGY_IDLE_TIMEOUT="20"
+
+# Zero-token KV-cache guard (default: 1; set 0 to disable)
+# AGY_KV_GUARD="1"
+
+# agy-handover Moonveil Ornith overrides (optional)
+# ORNITH_SSH_HOST="moonveil"
+# ORNITH_MODEL="ornith-1.5-9b"
+# ORNITH_URL=""
 
 # Mem0 user namespace (default: john)
 MEM0_USER="john"

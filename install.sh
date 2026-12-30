@@ -77,6 +77,8 @@ export AGY_ORIGINAL_BIN="\${AGY_ORIGINAL_BIN:-${DETECTED_AGY_ORIGINAL_BIN}}"
 exec "${HOME}/.config/agy/orchestrator/.venv/bin/python3" "${HOME}/.config/agy/orchestrator/orchestrator.py" "\$@"
 EOF
 chmod +x "${BIN_DIR}/agy"
+chmod +x "${DEST_DIR}/agy_handover.py"
+ln -sf "${DEST_DIR}/agy_handover.py" "${BIN_DIR}/agy-handover"
 
 # 5. Install Global Antigravity Lifecycle Hooks (merge non-destructively)
 echo "[5/7] Installing global Antigravity lifecycle hooks..."
