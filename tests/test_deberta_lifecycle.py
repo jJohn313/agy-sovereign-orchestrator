@@ -65,6 +65,7 @@ class TestDebertaLifecycle(unittest.TestCase):
     def test_3_daemon_gate_pre_turn_lifecycle(self):
         """Verify daemon gate_pre_turn spins model up, evaluates batch, and leaves model unloaded."""
         daemon = OrchestratorDaemon()
+        daemon.ornith = None  # Force local DeBERTa fallback path for lifecycle test
         self.assertFalse(daemon.engine.model_loaded)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -86,6 +87,7 @@ class TestDebertaLifecycle(unittest.TestCase):
     def test_4_daemon_selective_tool_gating(self):
         """Verify git prompt selectively enables git and keeps others pruned."""
         daemon = OrchestratorDaemon()
+        daemon.ornith = None  # Force local DeBERTa fallback path for lifecycle test
         with tempfile.TemporaryDirectory() as tmpdir:
             req = {
                 "action": "gate_pre_turn",

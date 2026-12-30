@@ -21,6 +21,7 @@ import fcntl
 from typing import Dict, Any, Optional, List, Set
 
 from local_decision_engine import LocalDecisionEngine
+from ornith_client import OrnithClient
 
 logger = logging.getLogger("agy.daemon")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [DAEMON] %(message)s")
@@ -65,6 +66,7 @@ class OrchestratorDaemon:
         self.socket_path = socket_path
         self.lock_path = lock_path
         self.lock_file = None
+        self.ornith = OrnithClient()
         self.engine = LocalDecisionEngine()
         self.running = False
         self.server_socket: Optional[socket.socket] = None
@@ -124,8 +126,11 @@ class OrchestratorDaemon:
         elif action == "gate_pre_turn":
             prompt = req.get("user_prompt", "")
             cwd = req.get("cwd", "")
-            state = f'The user asked: "{prompt}"' if prompt else f"WORKING_DIR: {cwd}"
+            ornith_res = self.ornith.pre_turn(prompt, cwd) if self.ornith else None
+            if ornith_res is not None:
+                return {"scores": ornith_res[0], "backend": "ornith"}
 
+            state = f'The user asked: "{prompt}"' if prompt else f"WORKING_DIR: {cwd}"
             with self.engine.active_session():
                 propositions = [
                     "The task requires using git or version control.",
@@ -143,7 +148,8 @@ class OrchestratorDaemon:
                     "needs_terminal": round(scores[2], 4),
                     "needs_codebase_search": round(scores[3], 4),
                     "needs_user_memory": round(scores[4], 4),
-                }
+                },
+                "backend": "deberta",
             }
 
         elif action == "pre_turn":
@@ -151,32 +157,69 @@ class OrchestratorDaemon:
             cwd = req.get("cwd", "")
             include_fixes = req.get("include_fixes", True)
             fix_threshold = req.get("fix_threshold", 0.80)
-            state = f'The user asked: "{prompt}"' if prompt else f"WORKING_DIR: {cwd}"
 
-            gate_props = [
-                "The task requires using git or version control.",
-                "The task requires reading, writing, or viewing files or directories.",
-                "The task requires running terminal shell commands or tests.",
-                "The task requires searching the codebase or symbol definitions.",
-                "The user is stating a personal preference such as a preferred theme or habit.",
-            ]
             skill_directive = ""
             skill_meta: Dict[str, Any] = {"auto": [], "confirm": []}
-            with self.engine.active_session():
-                gate_scores = self.engine.noul_batch(state, gate_props)
+            backend = "deberta"
+            scores_dict: Optional[Dict[str, float]] = None
+
+            if not hasattr(self, "_skill_router") or self._skill_router is None:
                 try:
-                    if not hasattr(self, "_skill_router") or self._skill_router is None:
-                        from skill_router import SkillRouter
-                        self._skill_router = SkillRouter()
-
-                    def _nli_in_session(s: str, hyps: List[str]) -> List[float]:
-                        return self.engine.noul_batch(s, hyps)
-
-                    sr = self._skill_router.match(prompt, nli_scorer=_nli_in_session)
-                    skill_directive = sr.get("directive", "")
-                    skill_meta = {"auto": sr.get("auto", []), "confirm": sr.get("confirm", [])}
+                    from skill_router import SkillRouter
+                    self._skill_router = SkillRouter()
                 except Exception as e:
-                    logger.error("Daemon pre_turn skill routing failed: %s", e)
+                    logger.error("SkillRouter init failed: %s", e)
+                    self._skill_router = None
+
+            # Primary: self-hosted Ornith-1.5-9B on Moonveil (0 MB Moonlight VRAM)
+            pb_names: List[str] = []
+            try:
+                from skill_router import PLAYBOOKS
+                pb_names = [pb["name"] for pb in PLAYBOOKS]
+            except Exception:
+                pass
+
+            ornith_res = self.ornith.pre_turn(prompt, cwd, playbook_names=pb_names) if self.ornith else None
+            if ornith_res is not None:
+                scores_dict, matched_pb = ornith_res
+                backend = "ornith"
+                if self._skill_router is not None:
+                    try:
+                        def _ornith_pb_scorer(_s: str, _hyps: List[str]) -> List[float]:
+                            return [1.0 if name == matched_pb else 0.0 for name in pb_names]
+                        sr = self._skill_router.match(prompt, nli_scorer=_ornith_pb_scorer)
+                        skill_directive = sr.get("directive", "")
+                        skill_meta = {"auto": sr.get("auto", []), "confirm": sr.get("confirm", [])}
+                    except Exception as e:
+                        logger.error("Daemon pre_turn skill routing failed: %s", e)
+            else:
+                # Fallback: local DeBERTa-v3-large (single VRAM load/unload cycle)
+                state = f'The user asked: "{prompt}"' if prompt else f"WORKING_DIR: {cwd}"
+                gate_props = [
+                    "The task requires using git or version control.",
+                    "The task requires reading, writing, or viewing files or directories.",
+                    "The task requires running terminal shell commands or tests.",
+                    "The task requires searching the codebase or symbol definitions.",
+                    "The user is stating a personal preference such as a preferred theme or habit.",
+                ]
+                with self.engine.active_session():
+                    gate_scores = self.engine.noul_batch(state, gate_props)
+                    scores_dict = {
+                        "needs_git": round(gate_scores[0], 4),
+                        "needs_filesystem": round(gate_scores[1], 4),
+                        "needs_terminal": round(gate_scores[2], 4),
+                        "needs_codebase_search": round(gate_scores[3], 4),
+                        "needs_user_memory": round(gate_scores[4], 4),
+                    }
+                    if self._skill_router is not None:
+                        try:
+                            def _nli_in_session(s: str, hyps: List[str]) -> List[float]:
+                                return self.engine.noul_batch(s, hyps)
+                            sr = self._skill_router.match(prompt, nli_scorer=_nli_in_session)
+                            skill_directive = sr.get("directive", "")
+                            skill_meta = {"auto": sr.get("auto", []), "confirm": sr.get("confirm", [])}
+                        except Exception as e:
+                            logger.error("Daemon pre_turn skill routing failed: %s", e)
 
             fix_directive = ""
             if include_fixes and prompt:
@@ -190,13 +233,8 @@ class OrchestratorDaemon:
 
             return {
                 "status": "ok",
-                "scores": {
-                    "needs_git": round(gate_scores[0], 4),
-                    "needs_filesystem": round(gate_scores[1], 4),
-                    "needs_terminal": round(gate_scores[2], 4),
-                    "needs_codebase_search": round(gate_scores[3], 4),
-                    "needs_user_memory": round(gate_scores[4], 4),
-                },
+                "backend": backend,
+                "scores": scores_dict,
                 "skill_directive": skill_directive,
                 "skills": skill_meta,
                 "fix_directive": fix_directive,
@@ -205,13 +243,34 @@ class OrchestratorDaemon:
         elif action == "filter_post_turn":
             prompt = req.get("user_prompt", "")
             summary = req.get("summary", "")
+            o_score = self.ornith.filter_post_turn(prompt, summary) if self.ornith else None
+            if o_score is not None:
+                return {"is_durable_knowledge": round(o_score, 4), "backend": "ornith"}
+
             state = f'Exchange: User asked "{prompt}" and system responded: "{summary}"'
             with self.engine.active_session():
                 durable = self.engine.noul(
                     state,
                     "This exchange establishes a permanent user preference, key architectural invariant, or durable rule."
                 )
-            return {"is_durable_knowledge": round(durable, 4)}
+            return {"is_durable_knowledge": round(durable, 4), "backend": "deberta"}
+
+        elif action == "compare_memory":
+            old_fact = req.get("old_fact", "")
+            new_fact = req.get("new_fact", "")
+            verdict = self.ornith.compare_memory(old_fact, new_fact) if self.ornith else None
+            if verdict is not None:
+                return {"decision": verdict, "backend": "ornith"}
+
+            props = [
+                f"Old recorded fact: {old_fact}. This old fact is now superseded or contradicted by: {new_fact}",
+                f"Existing knowledge '{old_fact}' already completely captures: {new_fact}",
+            ]
+            with self.engine.active_session():
+                sc = self.engine.noul_batch(f"New statement: {new_fact}\nExisting knowledge: {old_fact}", props)
+            c_sc, e_sc = float(sc[0]), float(sc[1])
+            decision = "supersede" if c_sc > 0.70 else ("duplicate" if e_sc > 0.75 else "keep_both")
+            return {"decision": decision, "backend": "deberta", "scores": [round(c_sc, 4), round(e_sc, 4)]}
 
         elif action == "query_fixes":
             query = req.get("query", "")

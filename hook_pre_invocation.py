@@ -18,7 +18,6 @@ if ORCH_DIR not in sys.path:
     sys.path.insert(0, ORCH_DIR)
 
 from daemon import DaemonClient
-from retrieval import TargetedVectorRetriever
 
 MEM0_BYPASS_TAGS = (
     "mem0_bypass",
@@ -142,6 +141,7 @@ def main():
         repo_overview_text = ""
         if cb_gate > 0.5 or mem_gate > 0.5:
             try:
+                from retrieval import TargetedVectorRetriever
                 retriever = TargetedVectorRetriever()
                 ret_ctx = retriever.retrieve(
                     user_prompt=user_prompt,

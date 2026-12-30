@@ -38,6 +38,7 @@ py-modules = [
     "mcp_installer",
     "meta_tools",
     "orchestrator",
+    "ornith_client",
     "post_turn_hook",
     "repo_intel_client",
     "retrieval",

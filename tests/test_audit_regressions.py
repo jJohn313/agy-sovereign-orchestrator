@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(os.path.dirname(__file__))))
 
 from code_indexer import IncrementalGitIndexer
 from daemon import DaemonClient, OrchestratorDaemon
+from ornith_client import OrnithClient
 from exec_tool import ExecTool
 from hook_post_invocation import inspect_recent_transcript
 import hook_pre_invocation
@@ -174,6 +175,7 @@ class TestAuditRegressions(unittest.TestCase):
             sock_path = os.path.join(tmpdir, "d.sock")
             lock_path = os.path.join(tmpdir, "d.lock")
             daemon = OrchestratorDaemon(socket_path=sock_path, lock_path=lock_path)
+            daemon.ornith = None  # Keep test fully isolated from LAN
             t = threading.Thread(target=daemon.start, daemon=True)
             t.start()
             client = DaemonClient(socket_path=sock_path, lock_path=lock_path)
@@ -297,6 +299,42 @@ class TestAuditRegressions(unittest.TestCase):
         sys_msg = r2["messages"][0]["content"]
         self.assertNotIn("custom_home_scripts", sys_msg)
         self.assertIn("repo_roots", sys_msg)
+
+    def test_ornith_primary_fallback_and_cooldown(self):
+        import urllib.error
+        client = OrnithClient(url="http://127.0.0.1:9/v1/chat/completions", key_file="/nonexistent")
+        with patch("ornith_client.urllib.request.urlopen", side_effect=urllib.error.URLError("down")) as m_open:
+            self.assertIsNone(client.pre_turn("git status"))
+            # Cooldown skips network call immediately on second call
+            self.assertIsNone(client.pre_turn("git status"))
+            self.assertEqual(m_open.call_count, 1)
+
+        daemon = OrchestratorDaemon()
+        daemon.ornith = MagicMock()
+        daemon.ornith.pre_turn.return_value = (
+            {"needs_git": 1.0, "needs_filesystem": 0.0, "needs_terminal": 0.0, "needs_codebase_search": 0.0, "needs_user_memory": 0.0},
+            "none",
+        )
+        daemon.ornith.compare_memory.return_value = "keep_both"
+        daemon.engine = MagicMock()
+        daemon.engine.model_loaded = False
+
+        res = daemon.handle_request({"action": "pre_turn", "user_prompt": "git status", "include_fixes": False})
+        self.assertEqual(res["backend"], "ornith")
+        self.assertEqual(res["scores"]["needs_git"], 1.0)
+        daemon.engine.active_session.assert_not_called()
+
+        cmp_res = daemon.handle_request({"action": "compare_memory", "old_fact": "a", "new_fact": "b"})
+        self.assertEqual(cmp_res, {"decision": "keep_both", "backend": "ornith"})
+
+        # When Ornith returns None, daemon falls back to DeBERTa
+        daemon.ornith.pre_turn.return_value = None
+        daemon.engine.noul_batch.return_value = [0.9, 0.0, 0.0, 0.0, 0.0]
+        daemon.engine.active_session.return_value.__enter__ = MagicMock(return_value=daemon.engine)
+        daemon.engine.active_session.return_value.__exit__ = MagicMock(return_value=False)
+        fb = daemon.handle_request({"action": "gate_pre_turn", "user_prompt": "git status"})
+        self.assertEqual(fb["backend"], "deberta")
+        daemon.engine.active_session.assert_called_once()
 
 
 if __name__ == "__main__":

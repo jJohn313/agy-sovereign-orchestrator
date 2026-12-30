@@ -99,8 +99,9 @@ flowchart TD
 
 | Module | Role |
 |---|---|
-| `daemon.py` | UDS daemon, framed IPC, `pre_turn`, `noul_batch`, tracked `async_reindex`, `DaemonClient` |
-| `local_decision_engine.py` | DeBERTa-v3-large NLI loader, VRAM lifecycle, `ORCH_GATE_MODE=lite`, calibrated fallback |
+| `daemon.py` | UDS daemon, framed IPC, Ornith-primary / DeBERTa-fallback `pre_turn`, `compare_memory`, `DaemonClient` |
+| `ornith_client.py` | Primary self-hosted Ornith-1.5-9B client (Moonveil `:11434`, non-thinking JSON, cooldown circuit breaker) |
+| `local_decision_engine.py` | Fallback DeBERTa-v3-large NLI engine, VRAM lifecycle, `ORCH_GATE_MODE=lite` |
 | `hook_pre_invocation.py` | AGY PreInvocation hook (silent on zero signal, transcript tail-read, away detection) |
 | `hook_post_invocation.py` | AGY PostInvocation hook (durable write gate, change detection trigger) |
 | `post_turn_hook.py` | Dual-mode reindexing, SQLite telemetry, Memory Janitor, fix extraction |
@@ -164,7 +165,13 @@ TYPESAFE_API_KEY=""
 # GEMINI_API_KEY=""
 # ARGON_MODEL="gemini-4-argon"
 
-# Local NLI model backbone & mode
+# Primary System-1 Backend: Ornith-1.5-9B on Moonveil (fallback: local DeBERTa)
+# ORCH_PRIMARY_BACKEND="ornith"
+# MOONVEIL_LLM_URL="http://192.168.178.67:11434/v1/chat/completions"
+# MOONVEIL_LLM_KEY_FILE="~/.config/agy/moonveil_llm_key"
+# MOONVEIL_LLM_MODEL="ornith-1.5-9b"
+
+# Local NLI fallback model backbone & mode
 NLI_MODEL_NAME="cross-encoder/nli-deberta-v3-large"
 # ORCH_GATE_MODE="lite"
 

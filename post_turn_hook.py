@@ -195,21 +195,15 @@ class PostTurnHook:
                     if c.get("id") and c.get("memory", "")
                 ]
                 for cand_id, cand_text in valid_cands:
-                    props = [
-                        f"Old recorded fact: {cand_text}. This old fact is now superseded or contradicted by: {text}",
-                        f"Existing knowledge '{cand_text}' already completely captures: {text}",
-                    ]
-                    batch_resp = client.send_request({
-                        "action": "noul_batch",
-                        "state": f"New statement: {text}\nExisting knowledge: {cand_text}",
-                        "propositions": props,
+                    cmp_resp = client.send_request({
+                        "action": "compare_memory",
+                        "old_fact": cand_text,
+                        "new_fact": text,
                     })
-                    scores = batch_resp.get("results", [0.0, 0.0]) if batch_resp else [0.0, 0.0]
-                    contra_score = float(scores[0]) if len(scores) > 0 else 0.0
-                    entail_score = float(scores[1]) if len(scores) > 1 else 0.0
+                    decision = cmp_resp.get("decision", "keep_both") if cmp_resp else "keep_both"
 
-                    if contra_score > 0.70:
-                        logger.info("Memory Janitor: Contradiction detected (%.2f). Deleting superseded memory [%s]: %s", contra_score, cand_id, cand_text[:60])
+                    if decision == "supersede":
+                        logger.info("Memory Janitor (%s): Superseding memory [%s]: %s", cmp_resp.get("backend", "?"), cand_id, cand_text[:60])
                         try:
                             if _use_hub:
                                 mem0_client.delete(cand_id)
@@ -217,8 +211,8 @@ class PostTurnHook:
                                 memory.delete(cand_id)
                         except Exception as del_err:
                             logger.warning("Could not delete superseded memory: %s", del_err)
-                    elif entail_score > 0.75:
-                        logger.info("Memory Janitor: Fact already captured in memory [%s] (entailment=%.2f). Skipping duplicate write.", cand_id, entail_score)
+                    elif decision == "duplicate":
+                        logger.info("Memory Janitor (%s): Duplicate of memory [%s]. Skipping write.", cmp_resp.get("backend", "?"), cand_id)
                         return True
         except Exception as e:
             logger.warning("Memory Janitor pass skipped (%s); falling back to direct commit", e)
