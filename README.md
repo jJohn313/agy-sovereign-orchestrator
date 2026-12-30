@@ -2,208 +2,184 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10+-brightgreen.svg)](https://python.org)
-[![Architecture: System--1%20IPC](https://img.shields.io/badge/Architecture-System--1%20IPC-orange.svg)]()
+[![Tests: 73 Passing](https://img.shields.io/badge/Tests-73%20passing-success.svg)](#verification--test-suite)
+[![Architecture: System--1%20UDS](https://img.shields.io/badge/Architecture-System--1%20UDS-orange.svg)](#architecture-overview)
 
-Production-grade, fully sovereign System-1 routing, gating, and meta-tool escalation layer for the **Antigravity (`agy`) CLI environment**. 
+Local-first System-1 gating, hybrid retrieval, skill routing, KV-cache stabilization, and tool-safety layer for the **Antigravity (`agy`) CLI**.
 
-Designed to deliver sub-100ms deterministic decision gating, zero-latency inference via an auto-spawning Unix Domain Socket daemon, 75–90% prompt cache discounts via byte-invariant prefix locking, and autonomous verified MCP tool installation.
+Two integration modes:
+1. **AGY Lifecycle Hooks** (`hook_pre_invocation.py` / `hook_post_invocation.py`) — registered in `~/.gemini/config/hooks.json`. Emits compact `ephemeralMessage` hints only when signals fire (silent `{"injectSteps": []}` on zero-signal turns) so the provider's static KV-cache prefix stays intact.
+2. **Standalone CLI Wrapper** (`orchestrator.py` via `~/.local/bin/agy`) — full 4-phase loop with prefix-locked prompt assembly, append-only session tool scoping, autonomous MCP escalation, and session management (`agy-tui` / `agy_manager.py`).
 
 ---
 
-## 🏛️ Architecture Overview
+## Architecture Overview
 
 ```mermaid
 flowchart TD
-    User["User Prompt"] --> Mode["Mode-Aware TTY Gate\n(Interactive vs Headless)"]
-    Mode --> P1["Phase 1: System-1 Gating\n(Daemon IPC / Jev NLI &lt;50ms)"]
+    User["User Prompt"] --> PreHook["PreInvocation Hook\n(tail-reads transcript, fail-safe JSON)"]
+    PreHook --> Daemon["Auto-Spawning UDS Daemon\n(~/.config/agy/orchestrator.sock, 0600)"]
 
-    subgraph Daemon ["Auto-Spawning UDS Daemon (~/.config/agy/orchestrator.sock)"]
-        NLI["NLI Decision Engine\n(cross-encoder/nli-deberta-v3-large / FP16)"]
-        Idle["10-Minute Auto-Idle VRAM Unloader\n(Flushes CUDA cache on inactivity)"]
-        Stale["Stale Socket Recovery (100ms ping + auto-spawn)"]
+    subgraph UDS ["OrchestratorDaemon (4 MiB newline-framed JSON)"]
+        PreTurn["Single-Session pre_turn\n(1 CUDA load/unload cycle)"]
+        NLI["LocalDecisionEngine\n(DeBERTa-v3-large FP16 / ORCH_GATE_MODE=lite)"]
+        Skills["SkillRouter\n(FastEmbed SKILL.md + NLI playbooks)"]
+        Fixes["FixLedger\n(Moonveil mem0-hub / local Qdrant fallback)"]
+        Idle["Idle Exit & VRAM Unloader\n(AGY_IDLE_TIMEOUT, default 20s)"]
+        PreTurn --> NLI
+        PreTurn --> Skills
+        PreTurn --> Fixes
     end
-    P1 <--> Daemon
+    Daemon --> UDS
 
-    P1 --> P2["Phase 2: Targeted Vector Retrieval\n(Mem0 &gt;=0.75 + Top-K/MMR Deduplication)"]
-    P2 --> P3["Phase 3: Prefix Cache-Locked Prompt Assembly"]
+    PreHook --> Ret["TargetedVectorRetriever\n(sqlite-vec + FTS5 BM25 + RRF + Cosine MMR)"]
+    Ret --> Scout["EphemeralScout & RepoIntelClient\n(Moonveil AST skeletons + dirty-tree bypass)"]
+    Ret --> Ephem["Compact Ephemeral Injection\n(silent on zero-signal turns)"]
 
-    subgraph PrefixLock ["Prefix Cache Stabilization (Invariant Boundary)"]
-        L1["[1. Static Directives + Zero-Narration Tool Rule]"]
-        L2["[2. Invariant Tools: ponytail + enable_capability]"]
-        L3["[3. Minified Active Tools (Schema Stripped)]"]
-        L4a["[4. Invariant Repo Invariants & Root Configs]"]
-        
-        %% Cache boundary line
-        CacheCutoff["--- KV CACHE BOUNDARY ---"]
-        
-        L4b["[5. Dynamic Workspace State & Volatile Outlines]"]
-        L5["[6. Dynamic Turn Payload & MMR Vector Context]"]
-    end
-    P3 --> PrefixLock
-
-    PrefixLock --> Frontier["Frontier Model Turn Execution"]
-
-    Frontier --> ToolCall{"Tool Called?"}
-    ToolCall -- Standard Tool --> ExecTool["Execute Tool & Fold Output\n(T-1 Raw / T-2+ Compact Summary)"]
-    ExecTool --> Frontier
-    ToolCall -- enable_capability --> Escalate{"Escalation &lt;= 2?"}
-    Escalate -- Yes --> McpInstall["Autonomous MCP Installer\n- Schema Minifier (Strip Markdown/Descriptions)\n- Anti-Hallucination Verification\n- Sandboxed Handshake"]
-    McpInstall --> Frontier
-    Escalate -- No --> MaxErr["Return Max Escalations Error"] --> Frontier
-    ToolCall -- Response Complete --> P4["Phase 4: Downstream Write-Gate & Change Detection"]
+    Ephem --> Loop["Frontier Turn / orchestrator.py Loop\n(append-only tools, max_steps=25)"]
+    Loop --> PostHook["PostInvocation Hook / PostTurnHook\n(dual-mode reindex + Memory Janitor)"]
 
     subgraph PostTurn ["Post-Turn Lifecycle"]
-        WAL["SQLite WAL Concurrency Protection"]
-        Dual["Dual-Mode Change Detection\n(Git porcelain + Non-Git mtime)"]
-        Mem0["Mem0 Write-Gate (strictly &gt; 0.85)"]
+        Idx["IncrementalGitIndexer\n(git -z diff, atomic SQLite WAL txn)"]
+        Jan["Memory Janitor\n(noul_batch contradiction/entailment)"]
+        Hub["Moonveil mem0_client Hub\n(offline outbox safe)"]
     end
-    P4 --> PostTurn
+    PostHook --> PostTurn
 ```
 
 ---
 
-## ⚡ Key Features
+## Key Capabilities
 
-### 1. Prefix Cache Locking & Gemini Flash Optimization (`PromptPrefixStabilizer`)
-- **L4 Bifurcation:** Strictly separates static repository configurations and invariants (L4a) from volatile git porcelain status and outline digests (L4b). Volatile workspace state is injected into Layer 5 (Turn Payload), keeping the byte sequence before the KV cache cutoff 100% invariant.
-- **Deterministic Canonicalization:** Recursively sorts dictionary keys and primitive lists (`canonicalize_for_cache`) and strips non-deterministic metadata (`mtime`, `timestamp`, `pid`) before serialization.
-- **SHA-256 Cache Verification Digest:** Computes and logs a canonical SHA-256 hash of the static prefix (`L1` through `L4a`) on every turn to guarantee prefix cache hit verification.
-- **Zero-Narration Tool Directives:** Layer 1 instructs the model to emit only the tool invocation block without pre-thought narration or conversational preambles, cutting output latency and saving 40–100 tokens per loop cycle.
-- **Bounded Verification & Polling Loops (Rule #4):** Mandates that service/socket convergence checks are written as brief, bounded loops directly inside the single turn (total wait $\le 10$s) rather than burning separate API roundtrips polling status.
-- **Zero-Turn REPL Probing & Schema Consolidation (Rule #5):** Consolidates exploratory inspections into a single test script in Turn 1, proceeding immediately to implementation without sequential micro-probing.
+### 1. Single-Session UDS Daemon & Hardened IPC (`daemon.py`, `local_decision_engine.py`)
+- **Unix Domain Socket (`~/.config/agy/orchestrator.sock`)** bound with `umask(0o077)` and `0600` permissions; lock file is never unlinked (prevents `flock` inode races).
+- **Newline-framed JSON IPC** capped at 4 MiB (fixes >64 KiB single-`recv` truncation), `5.0s` server request timeout, `60.0s` client response timeout, direct-connect-first RPC, and stale-socket recovery.
+- **Single VRAM cycle `pre_turn`:** runs DeBERTa-v3-large gating (`noul_batch`) and `SkillRouter` inside one `active_session()` context window, plus `FixLedger` lookup.
+- **Idle unload & auto-exit:** releases CUDA VRAM and exits after `AGY_IDLE_TIMEOUT` seconds (default `20s`), pausing exit while background `async_reindex` threads are active. Set `ORCH_GATE_MODE=lite` to skip loading the local NLI model.
 
-### 2. Multi-Turn ReAct Historical Tool Compaction (`orchestrator.py`)
-- **Sliding-Window Folding:** Prevents quadratic token growth during extended agentic loops.
-- **$T-1$ Raw Fidelity:** Preserves the immediate previous turn's tool output in full raw detail (syntax trees, active compiler errors, line numbers).
-- **$T \le -2$ Semantic Stubs:** Folds older tool responses into structured JSON stubs:
-  ```json
-  {"tool": "ripgrep", "status": "ok", "summary": "Found 4 matches in src/core/engine.rs..."}
-  ```
-- **Error Anchor Preservation:** Non-zero exits or error anchors (`Error:`, `Traceback`, `fatal:`, `panic!`) automatically set `status: "err"` and preserve the primary failure line while capping summary length at $\le 250$ characters.
-- **Non-Destructive Invariant:** Compaction occurs strictly at the outbound model serialization layer; internal history and execution telemetry retain complete fidelity.
+### 2. KV-Cache & Token Optimizations (`hook_pre_invocation.py`, `orchestrator.py`, `schema_minifier.py`)
+- **Silent zero-signal hook:** returns `{"injectSteps": []}` (0 tokens) when no gate exceeds `0.50` and no retrieval, fix, skill, or away directive fires. When active, emits only matched signals without duplicating static rules.
+- **Compact `l4a_static`:** stores root directories (`repo_roots`, `script_roots`, `config_hubs`) and concise invariants instead of enumerating every script/repo on disk.
+- **Append-only session tool scoping:** keeps mounted dynamic tool schemas appended in insertion order (`preserve_order=True`), preventing mid-session byte shifts when a new tool is mounted.
+- **Historical tool compaction:** keeps $T-1$ tool responses raw and folds $T \le -2$ turns into compact JSON stubs (`status`, `summary` $\le 250$ chars) without overwriting parsed JSON `"ok"` summaries.
+- **Schema minifier:** strips verbose metadata (`markdownDescription`, `examples`, `$schema`, etc.) and truncates non-exempt descriptions to $\le 12$ words while preserving `$defs`, `$ref`, `anyOf`, `oneOf`, `allOf`, `additionalProperties`, `inputSchema`, `format`, `minimum`, `maximum`, and `const`.
+- **Per-session telemetry:** tracks hit/bust counts in SQLite (`prefix_cache_sessions`) keyed by `AGY_SESSION_ID`, `AGY_CONVERSATION_ID`, or `cwd`.
 
-### 3. Dynamic Vector MMR & Top-4 Capping (`retrieval.py`)
-- **Combined Hard Cap (`max_k = 4`):** Caps total retrieved context chunks from Mem0 and Codebase indices to prevent prompt bloat.
-- **MMR Jaccard Token Deduplication:** Computes word-level Jaccard similarity across candidates; drops redundant reformulations exceeding $> 0.60$ overlap.
-- **Canonical Source Tags:** Formats surviving chunks with structured tags (`[codebase:path:lines]` or `[mem0:id]`).
-- **Clean No-Op:** Returns strictly empty string `""` when no candidates clear the $\ge 0.75$ similarity threshold, eliminating ghost headers.
+### 3. Semantic Skill & Playbook Router (`skill_router.py`)
+- Scans `SKILL.md` frontmatter across `~/.gemini/skills`, `~/.gemini/config/plugins/ponytail/skills`, and builtin skills (deduplicated).
+- Caches normalized FastEmbed vectors at `~/.cache/agy/skill_router_cache.json` with a 10s stat-only TTL and content-hash signature; writes atomically via `NamedTemporaryFile` + `os.replace`.
+- Strips `~/...` and absolute paths before embedding; runs DeBERTa NLI scoring for confirm-first multi-agent playbooks while keeping confirm-first skills (e.g. `argon`) surfaced.
 
-### 4. MCP Schema Minification (`schema_minifier.py`)
-- **Token Pruning:** Strips `markdownDescription`, nested examples, `$schema`, and non-standard annotations from MCP schemas upon registration.
-- **Parameter Slicing:** Truncates tool and parameter descriptions to $\le 12$ words while preserving all structural validation keys (`type`, `properties`, `required`, `enum`, `items`, `default`).
-- Saves 150–400 tokens per registered tool on every model invocation.
+### 4. Hybrid Retrieval, AST Indexing & Repo Intel (`retrieval.py`, `code_indexer.py`, `repo_intel_client.py`, `ephemeral_scout.py`)
+- **Hybrid search:** combines dense `sqlite-vec` cosine search with stopword-filtered FTS5 BM25 via Reciprocal Rank Fusion (RRF), rank-decayed pure-lexical scoring, batched embedding fetches, and cosine MMR deduplication (`>= 0.80`).
+- **Atomic AST-aware indexing:** `IncrementalGitIndexer` uses `git ls-files -z` and `git diff --name-status -z`, skips >1 MiB/binary files, guards against concurrent runs with per-repo locks, aborts instead of inserting zero vectors when the embedder is unavailable, and commits `DELETE` + `INSERT` + `last_indexed_commit` in one SQLite transaction.
+- **Repo intelligence & dirty-tree bypass:** fetches pre-computed skeletons from Moonveil (`http://192.168.178.67:8083/data/repo_intel`) with atomic cache writes and 60s negative backoff; uses `git status --porcelain=v1 -uall -z` so locally modified files (including in subdirectories) fall back to local Python/Rust/TS/JS/Go AST extraction.
+- **Localization scout:** `EphemeralScout` uses identifier-aware tokenizing, bounded `os.walk`, single-instance lock (`~/.cache/agy/qwen_scout.lock`), model availability check via `/api/tags`, and immediate VRAM purge.
 
-### 5. Auto-Spawning Unix Domain Socket Daemon (`daemon.py`)
-- Eliminates PyTorch model loading latency on repeated turns via persistent UDS IPC at `~/.config/agy/orchestrator.sock`.
-- **Stale Socket Recovery:** Pings with a 100ms timeout; immediately unlinks dead sockets, background-spawns a new daemon, and binds within 1.0s.
+### 5. Episodic Fix Ledger & Memory Janitor (`fix_ledger.py`, `post_turn_hook.py`)
+- Prefers the Moonveil HTTP `mem0_client` hub (with offline outbox), with an isolated local Qdrant fallback at `~/.local/share/agy/fix_ledger_qdrant` (no exclusive lock collision with Mem0).
+- Memory Janitor runs batched `noul_batch` contradiction/entailment checks against high-confidence matches before committing (`> 0.85` durable knowledge threshold) and respects zero-persistence / `mem0_bypass` pragmas.
+- Per-directory `last_turn_ts` tracking, mount-safe `os.walk` (skips `$HOME`, `/`, FUSE/NFS mounts), and `timeout=15` on all `git` and `sem-index` calls.
 
-### 6. 10-Minute Auto-Idle VRAM Unloader (`local_decision_engine.py`)
-- Monitors inactivity. If no requests arrive for **10 minutes**, it offloads model tensors and executes:
-  ```python
-  import gc, torch
-  gc.collect()
-  torch.cuda.empty_cache()
-  torch.cuda.ipc_collect()
-  ```
-- Instantly re-arms on the next request within ~400ms.
+### 6. Execution Guard, Log Folding & MCP Safety (`exec_tool.py`, `sanitizer.py`, `mcp_installer.py`, `meta_tools.py`)
+- **Non-interactive shell guard:** peels `sudo`/`doas`/`env`/`command`/`exec`/`bash -c`, splits `&`/`$(...)`/pipes, parses shell comments via `shlex.split(..., comments=True)`, handles SSH `-o`/`-J`/etc. flags accurately, and kills entire process groups (`start_new_session=True` + `os.killpg`) on timeout.
+- **Strict shell dispatch:** `orchestrator._default_tool_executor` executes shell commands strictly for explicit shell tool names (`run_command`, `bash`, `terminal`, `terminal_action`).
+- **Log sanitizer:** strips CSI private and OSC ANSI sequences, avoids collapsing JSON or error lines, and preserves traceback/error context windows without negative fold counts.
+- **MCP installer:** validates `@modelcontextprotocol/[a-z0-9-]+` strictly, kills timed-out handshake process groups, requires a valid JSON-RPC `result` object, and writes `mcps.json` atomically under `flock`.
+- **Argon CLI (`invoke_argon.py`):** sends API key via `x-goog-api-key` header (never in URL), supports `ARGON_MODEL`, guards empty `candidates`, and filters `thought: true` blocks.
 
-### 7. Ephemeral Per-Turn Tool Scoping & Escalation Limit
-- Every turn resets active tools strictly to baseline invariants (`ponytail`, `enable_capability`).
-- Dynamic tools (`git`, `filesystem`, `terminal`) are mounted only for that specific turn.
-- Enforces a hard limit of **maximum 2 escalations per turn** to prevent infinite loops.
-
-### 8. Autonomous Sandboxed MCP Installer (`mcp_installer.py`)
-- **Anti-Hallucination Verification:** Validates packages against official registries before executing.
-- **Sandboxed Standards:** Node MCPs run on-demand via `npx -y`; Python MCPs run in isolated sub-venvs.
-- **Pre-Flight Handshake:** Verifies stdio initialization within 2.0 seconds before committing to `mcps.json`.
-- **Standby State:** Autonomously installed tools are registered as Standby (unmounted on next turn).
-
-### 9. Fault-Tolerant AST Parsing & Change Detection
-- **Adaptive Code Extraction:** Injects full files when $\le 300$ lines; condensed structural view for files $> 300$ lines.
-- **Dual-Mode Change Detection (`post_turn_hook.py`):** Automatically detects Git modifications or non-Git file `mtime` changes to trigger `sem-index`.
-- **SQLite WAL Concurrency:** Protects `~/.cache/workspaces_vec.db` with WAL mode and `PRAGMA busy_timeout = 5000`.
-
-### 10. Zero-Persistence & Mem0 Memory Isolation Directives
-- **Pragma Bypassing:** When prompts contain `[MEM0 DIRECTIVE: DO NOT LOG THIS SESSION TO EXTERNAL MEMORY. LOCAL REUSE ONLY.]` or `<!-- PRAGMA: ZERO_PERSISTENCE, MEM0_BYPASS -->`:
-  - `hook_pre_invocation.py` sets `mem_gate = 0.0`, completely bypassing external vector memory retrieval.
-  - `hook_post_invocation.py` and `post_turn_hook.py` immediately suppress DeBERTa durable knowledge extraction, guaranteeing 0 writes to Mem0.
-- Guarantees ephemeral, machine-isolated sessions for automated batch pipelines, university worksheets, and sensitive local evaluations.
-
-### 11. Headless & Batch Pipeline Execution (`agy exec -`)
-- **Non-Interactive Piping:** Seamlessly handles piped prompts (`subprocess.run(["agy", "exec", "-"], input=...)`) or inline arguments without curses overhead or interactive banners.
-- **Workspace-Aware Project Tagging:** Automatically resolves working directory scope (e.g. tagging Obsidian `StudyVault` sessions with `--project study-vault`) to isolate batch automation from standard CLI project history.
-
-### 12. Workspace-Aware Session Management (`agy_manager.py`)
-- **Terminal Scoping:** When running `agy` or `agy list`, the manager detects whether the working directory is inside a dedicated workspace (e.g., `StudyVault/`) and filters conversations accordingly.
-- **Interactive Scope Toggle:** In the curses session selector, pressing `[Tab]` instantly toggles between `[Projects]` and `[StudyVault]` views.
-- **Ambiguity & Polluting Prevention:** Prevents batch runs from cluttering primary software development chat history while keeping them fully accessible in their own workspace.
-
-### 13. Frontier Surgical Reasoning Gateway (`invoke_argon.py`)
-- **Two-Tier Scout/Reasoner Architecture:** Gemini 3.8 Flash scouts AST symbols and minified slices for free; Gemini 4 Argon executes deep surgical reasoning.
-- **Thought-Safe Multi-Part Extraction:** Safely extracts text parts while filtering out internal chain-of-thought blocks (`thought: True`).
-- **Batch Multi-Symbol Escalation:** When Argon requests missing context via `[NEED_CONTEXT: file#symbol]`, `re.findall` batch-resolves all requested slices in a single turn, preserving native multi-part conversation history (`candidate['content']`) and benefiting from implicit prefix caching (at $\ge 4{,}096$ tokens).
-- **Ambiguity-Protected 3-Tier Patching:** Resilient search-and-replace engine handling trailing whitespace differences, indentation offsets, multiple match collision rejection (`count > 1`), and CRLF/LF line-ending preservation.
-
+### 7. Zero-Persistence, Headless & Away Mode
+- Prompts containing `mem0_bypass`, `zero_persistence`, or `do not log this session` suppress both Mem0 retrieval and post-turn durable memory commits.
+- `agy exec -` forwards piped/headless prompts directly to the underlying `agy` binary with workspace-aware project tagging.
+- Away detection checks semantic intent, `$XDG_RUNTIME_DIR/headless_away_mode` (or uid-owned `/tmp/headless_away_mode`), Hyprland DPMS state, and SSH env vars; uses `~/1_Projects/agy-voice-hub` if present for isolated Discord threads.
 
 ---
 
-## 🚀 Quick Deployment
+## Module Layout
 
-### One-Command Deployment
+| Module | Role |
+|---|---|
+| `daemon.py` | UDS daemon, framed IPC, `pre_turn`, `noul_batch`, tracked `async_reindex`, `DaemonClient` |
+| `local_decision_engine.py` | DeBERTa-v3-large NLI loader, VRAM lifecycle, `ORCH_GATE_MODE=lite`, calibrated fallback |
+| `hook_pre_invocation.py` | AGY PreInvocation hook (silent on zero signal, transcript tail-read, away detection) |
+| `hook_post_invocation.py` | AGY PostInvocation hook (durable write gate, change detection trigger) |
+| `post_turn_hook.py` | Dual-mode reindexing, SQLite telemetry, Memory Janitor, fix extraction |
+| `orchestrator.py` | Standalone 4-phase loop, prefix stabilizer, append-only tools, `max_steps=25` |
+| `skill_router.py` | FastEmbed `SKILL.md` + NLI confirm-first playbook router |
+| `retrieval.py` | Hybrid `sqlite-vec` + FTS5 BM25 + RRF + Vector MMR, shared Mem0/embedder helpers |
+| `code_indexer.py` | Atomic AST-aware Git indexer (`git -z`, per-repo locks, zero-vector abort) |
+| `repo_intel_client.py` | Moonveil skeleton client, dirty-tree bypass, local Python/Rust/TS/JS/Go extractor |
+| `ephemeral_scout.py` | Ollama localization scout with single-instance lock & VRAM purge |
+| `fix_ledger.py` | Verified troubleshooting fix & dead-end ledger (Moonveil hub + isolated Qdrant) |
+| `exec_tool.py` | Non-interactive bash guard, wrapper peeling, process-group timeout kills |
+| `sanitizer.py` | ANSI stripping & semantic error-anchored log folding |
+| `schema_minifier.py` | MCP schema minifier preserving `$defs`/`$ref`/`anyOf`/`inputSchema` |
+| `meta_tools.py` | Capability catalog, `enable_capability` dispatcher, sorted system anchors |
+| `mcp_installer.py` | Strict package allowlist, JSON-RPC handshake, flocked atomic `mcps.json` writer |
+| `jev_client.py` | Optional TypeSafe Jev client using stdlib `urllib.request` |
+| `invoke_argon.py` | Gemini Argon CLI gateway (`x-goog-api-key`, thought-safe extraction) |
+| `agy_manager.py` | Workspace-scoped curses session selector fallback |
 
-To deploy onto any Linux/macOS host:
+---
+
+## Quick Deployment
 
 ```bash
 git clone https://github.com/jJohn313/agy-sovereign-orchestrator.git
+# Local Forgejo mirror: forgejo@git.lan:John/agy-sovereign-orchestrator.git
 cd agy-sovereign-orchestrator
 ./install.sh
 ```
 
-The script will:
-1. Copy engine modules to `~/.config/agy/orchestrator/`.
-2. Provision an isolated virtual environment at `~/.config/agy/orchestrator/.venv`.
-3. Install required dependencies (`fastembed`, `sqlite-vec`, `mem0ai`, `transformers`, `torch`).
-4. Generate baseline configurations in `~/.config/agy/`.
-5. Install the global `agy` executable shim into `~/.local/bin/agy`.
-6. Run the full self-verification test suite.
+`install.sh`:
+1. Copies modules and tests to `~/.config/agy/orchestrator/` (and creates `~/.config/agy/env` mode `0600` if absent).
+2. Provisions `~/.config/agy/orchestrator/.venv` (`uv` if available, else `python3 -m venv`) and installs `requirements.txt` (`numpy`, `sqlite-vec`, `fastembed`, `mem0ai`, `qdrant-client`, `torch`, `transformers`).
+3. Installs `~/.local/bin/agy` without clobbering an existing binary (backs it up to `agy-bin`).
+4. Merges `sovereign-orchestrator` non-destructively into `~/.gemini/config/hooks.json` (with `.bak` backup) and symlinks `~/.gemini/antigravity-cli/hooks.json`.
+5. Runs the unit test suite and exits non-zero on failure.
 
 ---
 
-## 🛠️ Verification & Test Suite
+## Verification & Test Suite
 
-The repository includes a comprehensive 24-test verification suite covering all architectural subsystems:
+All **73 tests** across 13 suites run isolated (no live daemon, Mem0, `thejevai.com`, or HuggingFace downloads required):
 
 ```bash
-~/.config/agy/orchestrator/.venv/bin/python3 -m unittest discover -s tests/
+~/.config/agy/orchestrator/.venv/bin/python3 -m unittest discover -s tests/ -v
 ```
 
-### Verified Test Suites:
-* **`tests/test_orchestrator.py`**: Turn pipeline lifecycle, milestone reference generation, and baseline tool mounting.
-* **`tests/test_sovereign_upgrade.py`**: UDS daemon IPC, 10-minute idle VRAM unloading, error-anchored traceback folding, fault-tolerant AST parsing, and SQLite WAL concurrency.
-* **`tests/test_schema_minifier.py`**: MCP tool schema minification, description truncation ($\le 12$ words), and token size reduction.
-* **`tests/test_retrieval.py`**: MMR Jaccard token deduplication, Top-4 combined chunk capping, and clean empty string no-op.
-* **`tests/test_historical_compaction.py`**: Multi-turn tool output compaction, $T-1$ raw syntax preservation, and historical error anchor capture.
+Suites: `test_audit_regressions.py`, `test_bash_guard.py`, `test_deberta_lifecycle.py`, `test_frontier_calibration.py`, `test_historical_compaction.py`, `test_hybrid_code_search.py`, `test_localization_scout.py`, `test_orchestrator.py`, `test_prefix_cache_telemetry.py`, `test_repo_intel.py`, `test_retrieval.py`, `test_schema_minifier.py`, `test_sovereign_upgrade.py`.
 
 ---
 
-## ⚙️ Configuration
+## Configuration
 
-### `~/.config/agy/env`
+### `~/.config/agy/env` (mode `0600`)
 ```bash
-# TypeSafe Jev API Key (optional, defaults to local NLI daemon)
+# Optional TypeSafe Jev API key (defaults to local DeBERTa daemon)
 TYPESAFE_API_KEY=""
+# TYPESAFE_API_URL="https://thejevai.com/v1/systemone"
 
-# HuggingFace NLI Model Backbone
+# Gemini API key & model (invoke_argon.py)
+# GEMINI_API_KEY=""
+# ARGON_MODEL="gemini-4-argon"
+
+# Local NLI model backbone & mode
 NLI_MODEL_NAME="cross-encoder/nli-deberta-v3-large"
+# ORCH_GATE_MODE="lite"
 
-# Mem0 User Namespace
+# Daemon idle exit timeout in seconds (default: 20)
+# AGY_IDLE_TIMEOUT="20"
+
+# Mem0 user namespace (default: john)
 MEM0_USER="john"
 ```
 
 ### `~/.config/agy/mcps.json`
-Catalog defining installed capabilities (`git`, `filesystem`, `terminal`, `custom_home_tools`, `web_search`, `python_eval`) and dynamically installed MCP servers.
+Defines installed capabilities (`git`, `filesystem`, `terminal`, `custom_home_tools`, `web_search`, `python_eval`) and dynamically registered standby MCP servers.
 
 ---
 
-## 📄 License
-This project is distributed under the [MIT License](LICENSE).
+## License
+
+MIT License — see [LICENSE](LICENSE).
