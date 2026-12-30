@@ -16,11 +16,11 @@ echo " Deploying AGY Sovereign System-1 Orchestrator"
 echo "=========================================================="
 
 # 1. Create directories
-echo "[1/6] Creating system directories..."
+echo "[1/7] Creating system directories..."
 mkdir -p "${DEST_DIR}" "${CONFIG_DIR}" "${BIN_DIR}" "${DEST_DIR}/tests"
 
 # 2. Copy implementation modules
-echo "[2/6] Copying core engine modules to ${DEST_DIR}..."
+echo "[2/7] Copying core engine modules to ${DEST_DIR}..."
 cp "${SCRIPT_DIR}/"*.py "${DEST_DIR}/"
 cp "${SCRIPT_DIR}/requirements.txt" "${DEST_DIR}/"
 cp "${SCRIPT_DIR}/tests/"*.py "${DEST_DIR}/tests/"
@@ -32,12 +32,12 @@ if [ ! -f "${CONFIG_DIR}/mcps.json" ] && [ -f "${SCRIPT_DIR}/config/mcps.json" ]
 fi
 
 if [ ! -f "${CONFIG_DIR}/env" ] && [ -f "${SCRIPT_DIR}/config/env.example" ]; then
-    echo "       Creating ~/.config/agy/env from template..."
-    cp "${SCRIPT_DIR}/config/env.example" "${CONFIG_DIR}/env"
+    echo "       Creating ~/.config/agy/env from template (mode 0600)..."
+    install -m 600 "${SCRIPT_DIR}/config/env.example" "${CONFIG_DIR}/env"
 fi
 
 # 3. Setup Virtual Environment
-echo "[3/6] Setting up isolated Python runtime..."
+echo "[3/7] Setting up isolated Python runtime..."
 VENV_PATH="${DEST_DIR}/.venv"
 
 # Use uv if available, otherwise python3 -m venv
@@ -59,30 +59,14 @@ if [ -n "${SITE_PACKAGES}" ]; then
 fi
 
 # 4. Install Global Launcher Shim
-echo "[4/6] Installing global launcher shim at ${BIN_DIR}/agy..."
+echo "[4/7] Installing global launcher shim at ${BIN_DIR}/agy..."
 
-# Safely handle existing agy binary
-EXISTING_AGY=$(which agy 2>/dev/null || true)
-if [ -n "${EXISTING_AGY}" ] && [ "${EXISTING_AGY}" != "${BIN_DIR}/agy" ]; then
-    echo "       Found existing agy binary at ${EXISTING_AGY}"
-    # If the existing agy is already a shim pointing to this orchestrator, don't rename it
-    if ! grep -q "orchestrator.py" "${EXISTING_AGY}"; then
-        EXISTING_AGY_DIR=$(dirname "${EXISTING_AGY}")
-        AGY_BIN_PATH="${EXISTING_AGY_DIR}/agy-bin"
-        echo "       Renaming existing agy to ${AGY_BIN_PATH}..."
-        # Use sudo if it's in a system path
-        if [ ! -w "${EXISTING_AGY_DIR}" ]; then
-            sudo mv "${EXISTING_AGY}" "${AGY_BIN_PATH}"
-        else
-            mv "${EXISTING_AGY}" "${AGY_BIN_PATH}"
-        fi
-        export DETECTED_AGY_ORIGINAL_BIN="${AGY_BIN_PATH}"
-    else
-        echo "       Existing agy is already an orchestrator shim."
-        export DETECTED_AGY_ORIGINAL_BIN="${AGY_ORIGINAL_BIN:-$(which agy-bin 2>/dev/null || echo '')}"
-    fi
+# Safely handle existing agy binary (never overwrite a real binary without backing up)
+if [ -f "${BIN_DIR}/agy" ] && ! grep -q "orchestrator.py" "${BIN_DIR}/agy" 2>/dev/null; then
+    echo "       Backing up existing ${BIN_DIR}/agy to ${BIN_DIR}/agy-bin..."
+    mv "${BIN_DIR}/agy" "${BIN_DIR}/agy-bin"
+    export DETECTED_AGY_ORIGINAL_BIN="${BIN_DIR}/agy-bin"
 else
-    # Check if agy-bin exists
     export DETECTED_AGY_ORIGINAL_BIN="${AGY_ORIGINAL_BIN:-$(which agy-bin 2>/dev/null || echo '')}"
 fi
 
@@ -94,30 +78,35 @@ exec "${HOME}/.config/agy/orchestrator/.venv/bin/python3" "${HOME}/.config/agy/o
 EOF
 chmod +x "${BIN_DIR}/agy"
 
-# 5. Install Global Antigravity Lifecycle Hooks
+# 5. Install Global Antigravity Lifecycle Hooks (merge non-destructively)
 echo "[5/7] Installing global Antigravity lifecycle hooks..."
 mkdir -p "${HOME}/.gemini/config" "${HOME}/.gemini/antigravity-cli"
-cat << EOF > "${HOME}/.gemini/config/hooks.json"
-{
-  "sovereign-orchestrator": {
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "${DEST_DIR}/.venv/bin/python3 ${DEST_DIR}/hook_pre_invocation.py",
-        "timeout": 30
-      }
-    ],
-    "PostInvocation": [
-      {
-        "type": "command",
-        "command": "${DEST_DIR}/.venv/bin/python3 ${DEST_DIR}/hook_post_invocation.py",
-        "timeout": 30
-      }
-    ]
-  }
+HOOKS_FILE="${HOME}/.gemini/config/hooks.json"
+if [ -f "${HOOKS_FILE}" ]; then
+    cp "${HOOKS_FILE}" "${HOOKS_FILE}.bak"
+fi
+python3 - "${HOOKS_FILE}" "${DEST_DIR}" << 'PYEOF'
+import json, os, sys, tempfile
+hooks_path, dest_dir = sys.argv[1], sys.argv[2]
+data = {}
+if os.path.exists(hooks_path):
+    try:
+        with open(hooks_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+data["sovereign-orchestrator"] = {
+    "PreInvocation": [{"type": "command", "command": f"{dest_dir}/.venv/bin/python3 {dest_dir}/hook_pre_invocation.py", "timeout": 30}],
+    "PostInvocation": [{"type": "command", "command": f"{dest_dir}/.venv/bin/python3 {dest_dir}/hook_post_invocation.py", "timeout": 30}],
 }
-EOF
-ln -sf "${HOME}/.gemini/config/hooks.json" "${HOME}/.gemini/antigravity-cli/hooks.json"
+with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(hooks_path), delete=False, encoding="utf-8") as tf:
+    json.dump(data, tf, indent=2)
+    tmp = tf.name
+os.replace(tmp, hooks_path)
+PYEOF
+ln -sf "${HOOKS_FILE}" "${HOME}/.gemini/antigravity-cli/hooks.json"
 
 # 6. Ensure PATH includes ~/.local/bin
 echo "[6/7] Ensuring ~/.local/bin is in PATH..."
@@ -138,5 +127,6 @@ if "${VENV_PATH}/bin/python3" -m unittest discover -s "${DEST_DIR}/tests"; then
     echo " You can now run 'agy <prompt>' from any directory."
     echo "=========================================================="
 else
-    echo "Warning: Some verification tests encountered issues. Review logs above."
+    echo "Error: Verification tests failed. Review logs above." >&2
+    exit 1
 fi

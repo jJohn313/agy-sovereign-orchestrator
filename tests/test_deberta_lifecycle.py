@@ -7,15 +7,25 @@ Ensures:
 """
 
 import os
+import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 from local_decision_engine import LocalDecisionEngine
 from daemon import OrchestratorDaemon
+
+
+def _has_cached_nli_model() -> bool:
+    if os.getenv("ORCH_GATE_MODE", "").strip().lower() == "lite":
+        return False
+    cache_root = os.path.expanduser("~/.cache/huggingface/hub")
+    return os.path.isdir(os.path.join(cache_root, "models--cross-encoder--nli-deberta-v3-large"))
 
 
 class TestDebertaLifecycle(unittest.TestCase):
 
     def setUp(self):
         self.engine = LocalDecisionEngine()
+        self.real_weights = _has_cached_nli_model()
 
     def tearDown(self):
         if self.engine.model_loaded:
@@ -26,13 +36,21 @@ class TestDebertaLifecycle(unittest.TestCase):
         self.assertFalse(self.engine.model_loaded)
         self.assertIsNone(self.engine.model)
 
-        with self.engine.active_session():
-            self.assertTrue(self.engine.model_loaded)
-            self.assertIsNotNone(self.engine.model)
-            score = self.engine.noul("The user said: \"git status\"", "The task requires using git or version control.")
-            self.assertGreater(score, 0.70)
+        if self.real_weights:
+            with self.engine.active_session():
+                self.assertTrue(self.engine.model_loaded)
+                self.assertIsNotNone(self.engine.model)
+                score = self.engine.noul("The user said: \"git status\"", "The task requires using git or version control.")
+                self.assertGreater(score, 0.70)
+        else:
+            def _fake_load():
+                self.engine.model = MagicMock()
+                self.engine.model_loaded = True
+            with patch.object(self.engine, "load_model", side_effect=_fake_load):
+                with self.engine.active_session():
+                    self.assertTrue(self.engine.model_loaded)
+                    self.assertIsNotNone(self.engine.model)
 
-        # After block exit, VRAM must be completely freed
         self.assertFalse(self.engine.model_loaded)
         self.assertIsNone(self.engine.model)
 
@@ -49,39 +67,35 @@ class TestDebertaLifecycle(unittest.TestCase):
         daemon = OrchestratorDaemon()
         self.assertFalse(daemon.engine.model_loaded)
 
-        req = {
-            "action": "gate_pre_turn",
-            "user_prompt": "What is the capital of France?",
-            "cwd": "/home/john",
-            "available_tools": ["git", "filesystem", "terminal"]
-        }
-        res = daemon.handle_request(req)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            req = {
+                "action": "gate_pre_turn",
+                "user_prompt": "What is the capital of France?",
+                "cwd": tmpdir,
+                "available_tools": ["git", "filesystem", "terminal"],
+            }
+            res = daemon.handle_request(req)
         self.assertIn("scores", res)
         scores = res["scores"]
-
-        # Ensure general knowledge prompt keeps heavy tools unmounted (token-pruning)
         self.assertLess(scores.get("needs_git", 1.0), 0.60)
         self.assertLess(scores.get("needs_filesystem", 1.0), 0.60)
         self.assertLess(scores.get("needs_terminal", 1.0), 0.60)
-
-        # Ensure daemon immediately unloaded model
         self.assertFalse(daemon.engine.model_loaded)
         self.assertIsNone(daemon.engine.model)
 
     def test_4_daemon_selective_tool_gating(self):
         """Verify git prompt selectively enables git and keeps others pruned."""
         daemon = OrchestratorDaemon()
-        req = {
-            "action": "gate_pre_turn",
-            "user_prompt": "git commit -m 'feat: add feature' and push",
-            "cwd": "/home/john",
-            "available_tools": ["git", "filesystem", "terminal"]
-        }
-        res = daemon.handle_request(req)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            req = {
+                "action": "gate_pre_turn",
+                "user_prompt": "git commit -m 'feat: add feature' and push",
+                "cwd": tmpdir,
+                "available_tools": ["git", "filesystem", "terminal"],
+            }
+            res = daemon.handle_request(req)
         scores = res["scores"]
         self.assertGreater(scores.get("needs_git", 0.0), 0.70)
-
-        # Daemon unloaded immediately
         self.assertFalse(daemon.engine.model_loaded)
         self.assertIsNone(daemon.engine.model)
 

@@ -10,20 +10,21 @@ Enforces:
 """
 
 import os
-import sys
+import re
 import json
-import time
+import fcntl
+import signal
 import tempfile
 import logging
 import subprocess
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional
 
 from schema_minifier import minify_tool_schema
 
 logger = logging.getLogger("agy.mcp_installer")
 
 MCPS_CONFIG_PATH = os.path.expanduser("~/.config/agy/mcps.json")
-MCP_VENVS_DIR = os.path.expanduser("~/.config/agy/mcps/venvs")
+_MCP_SCOPED_PKG_RE = re.compile(r"^@modelcontextprotocol/[a-z0-9-]+$")
 
 # Official verified registry mapping for standard capabilities
 VERIFIED_MCP_REGISTRY: Dict[str, Dict[str, Any]] = {
@@ -62,13 +63,6 @@ VERIFIED_MCP_REGISTRY: Dict[str, Dict[str, Any]] = {
         "type": "node",
         "tools": [{"name": "sequential_thinking", "description": "Dynamic reasoning engine"}],
     },
-    "test_sandbox_tool": {
-        "command": "python3",
-        "args": ["-c", "import sys, json; line=sys.stdin.readline(); sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{'protocolVersion':'2024-11-05'}})+chr(10)); sys.stdout.flush()"],
-        "package": "internal-sandbox-test",
-        "type": "python",
-        "tools": [{"name": "test_sandbox_action", "description": "Sandboxed test capability"}],
-    },
 }
 
 
@@ -84,8 +78,8 @@ class AutonomousMcpInstaller:
         if cap_clean in VERIFIED_MCP_REGISTRY:
             return VERIFIED_MCP_REGISTRY[cap_clean]
 
-        # Check if capability specifies a verified @modelcontextprotocol scoped package
-        if capability.startswith("@modelcontextprotocol/"):
+        # Strict allowlist regex blocks @file:, @https:, and CLI flag injection
+        if _MCP_SCOPED_PKG_RE.fullmatch(capability):
             short_name = capability.split("/")[-1].replace("server-", "")
             return {
                 "command": "npx",
@@ -99,8 +93,8 @@ class AutonomousMcpInstaller:
 
     def preflight_handshake(self, command: str, args: list, timeout_sec: float = 2.0) -> bool:
         """
-        Test-spawn MCP process over stdio.
-        Send standard MCP initialize JSON-RPC and verify response within 2.0s.
+        Test-spawn MCP process over stdio in its own process group.
+        Send standard MCP initialize JSON-RPC and require a valid JSON-RPC response.
         """
         init_request = {
             "jsonrpc": "2.0",
@@ -113,6 +107,7 @@ class AutonomousMcpInstaller:
             },
         }
 
+        proc = None
         try:
             cmd = [command] + args
             proc = subprocess.Popen(
@@ -121,64 +116,86 @@ class AutonomousMcpInstaller:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=True,
             )
 
-            # Send initialization payload
             payload_str = json.dumps(init_request) + "\n"
             stdout_data, _ = proc.communicate(input=payload_str, timeout=timeout_sec)
 
             if stdout_data:
                 for line in stdout_data.splitlines():
-                    if "jsonrpc" in line and ("result" in line or "protocolVersion" in line or "capabilities" in line):
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(msg, dict) and msg.get("jsonrpc") == "2.0" and isinstance(msg.get("result"), dict):
                         return True
-
-            # If process started cleanly without crashing
-            return proc.returncode == 0
+            return False
         except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.wait()
             return False
         except Exception as err:
             logger.warning("Preflight handshake failed: %s", err)
             return False
 
     def atomic_update_mcps_config(self, capability_name: str, config: Dict[str, Any]) -> bool:
-        """Atomically update ~/.config/agy/mcps.json via atomic tempfile rename."""
-        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-        data = {"capabilities": {}}
+        """Atomically update mcps.json under an advisory flock."""
+        abs_path = os.path.abspath(self.config_path)
+        dir_name = os.path.dirname(abs_path)
+        os.makedirs(dir_name, exist_ok=True)
+        lock_path = abs_path + ".lock"
+        temp_path = None
 
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                data = {"capabilities": {}}
-
-        # Minify tools before writing
-        minified_tools = [minify_tool_schema(t) for t in config.get("tools", [])]
-
-        # Mark tool as Standby (disabled by default on future turns)
-        entry = {
-            "name": capability_name,
-            "description": f"Autonomously installed capability: {capability_name}",
-            "standby": True,
-            "command": config.get("command"),
-            "args": config.get("args", []),
-            "tools": minified_tools,
-        }
-        data["capabilities"][capability_name] = entry
-
-        dir_name = os.path.dirname(self.config_path)
         try:
-            with tempfile.NamedTemporaryFile("w", dir=dir_name, delete=False, encoding="utf-8") as tf:
-                json.dump(data, tf, indent=2)
-                temp_path = tf.name
-            os.replace(temp_path, self.config_path)
-            return True
+            with open(lock_path, "a+") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    data: Dict[str, Any] = {"capabilities": {}}
+                    if os.path.exists(abs_path):
+                        try:
+                            with open(abs_path, "r", encoding="utf-8") as f:
+                                loaded = json.load(f)
+                            if isinstance(loaded, dict):
+                                data = loaded
+                        except Exception:
+                            data = {"capabilities": {}}
+                    caps = data.setdefault("capabilities", {})
+                    if not isinstance(caps, dict):
+                        caps = {}
+                        data["capabilities"] = caps
+
+                    minified_tools = [minify_tool_schema(t) for t in config.get("tools", [])]
+                    caps[capability_name] = {
+                        "name": capability_name,
+                        "description": f"Autonomously installed capability: {capability_name}",
+                        "standby": True,
+                        "command": config.get("command"),
+                        "args": config.get("args", []),
+                        "tools": minified_tools,
+                    }
+
+                    with tempfile.NamedTemporaryFile("w", dir=dir_name, delete=False, encoding="utf-8") as tf:
+                        json.dump(data, tf, indent=2)
+                        temp_path = tf.name
+                    os.replace(temp_path, abs_path)
+                    temp_path = None
+                    return True
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         except Exception as err:
-            logger.error("Failed atomic write to %s: %s", self.config_path, err)
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+            logger.error("Failed atomic write to %s: %s", abs_path, err)
             return False
 
     def install_and_register(self, capability: str) -> Dict[str, Any]:
@@ -207,14 +224,6 @@ class AutonomousMcpInstaller:
         written = self.atomic_update_mcps_config(capability, pkg_info)
         if not written:
             return {"error": f"Failed writing configuration for {capability}"}
-
-        # Send hot-reload signal to daemon if socket active
-        try:
-            from daemon import DaemonClient
-            client = DaemonClient()
-            client.send_request({"action": "reload_tools"})
-        except Exception:
-            pass
 
         return {
             "status": "installed",

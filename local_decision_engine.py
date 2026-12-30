@@ -9,7 +9,7 @@ import gc
 import re
 import logging
 from contextlib import contextmanager
-from typing import Dict, Any, List, Optional, Union, Tuple
+from typing import Dict, List, Optional, Union, Tuple
 
 logger = logging.getLogger("agy.local_decision_engine")
 
@@ -20,8 +20,9 @@ FALLBACK_MODEL_NAME = "dleemiller/finecat-nli-l"
 class LocalDecisionEngine:
     """Local Sovereign System-1 NLI Decision Engine with VRAM lifecycle management."""
 
-    def __init__(self, model_name: str = DEFAULT_MODEL_NAME):
-        self.model_name = model_name
+    def __init__(self, model_name: Optional[str] = None):
+        self.model_name = model_name or os.getenv("NLI_MODEL_NAME", DEFAULT_MODEL_NAME)
+        self._loaded_model_name: Optional[str] = None
         self.model = None
         self.tokenizer = None
         self.device = None
@@ -57,6 +58,11 @@ class LocalDecisionEngine:
         if self.model_loaded and self.model is not None:
             return
 
+        if os.environ.get("ORCH_GATE_MODE", "").strip().lower() == "lite":
+            logger.info("ORCH_GATE_MODE=lite active; skipping local NLI model load.")
+            self.model_loaded = False
+            return
+
         torch = self._init_torch()
         if torch is None:
             logger.warning("PyTorch not installed; running in sovereign fallback mode.")
@@ -75,32 +81,36 @@ class LocalDecisionEngine:
         try:
             from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-            # Keep tokenizer cached in CPU RAM across VRAM unloads
-            if self.tokenizer is None:
+            last_err = None
+            for candidate in (self.model_name, FALLBACK_MODEL_NAME):
                 try:
-                    self.tokenizer = AutoTokenizer.from_pretrained(self.model_name, local_files_only=True)
-                except Exception:
-                    self.tokenizer = AutoTokenizer.from_pretrained(FALLBACK_MODEL_NAME, local_files_only=True)
-
-            try:
-                self.model = AutoModelForSequenceClassification.from_pretrained(
-                    self.model_name,
-                    dtype=dtype,
-                    local_files_only=True,
-                ).to(self.device)
-            except Exception as e_local:
-                try:
-                    self.model = AutoModelForSequenceClassification.from_pretrained(
-                        FALLBACK_MODEL_NAME,
-                        dtype=dtype,
-                        local_files_only=True,
-                    ).to(self.device)
-                except Exception:
-                    raise RuntimeError(f"Local files not cached ({e_local}); using calibrated NLI")
-
-            self.model.eval()
-            self.model_loaded = True
-            logger.info("NLI model successfully loaded on %s", self.device)
+                    if self.tokenizer is None or self._loaded_model_name != candidate:
+                        tok = AutoTokenizer.from_pretrained(candidate, local_files_only=True)
+                    else:
+                        tok = self.tokenizer
+                    try:
+                        mdl = AutoModelForSequenceClassification.from_pretrained(
+                            candidate,
+                            dtype=dtype,
+                            local_files_only=True,
+                        ).to(self.device)
+                    except TypeError:
+                        mdl = AutoModelForSequenceClassification.from_pretrained(
+                            candidate,
+                            torch_dtype=dtype,
+                            local_files_only=True,
+                        ).to(self.device)
+                    self.tokenizer = tok
+                    self.model = mdl
+                    self._loaded_model_name = candidate
+                    self.model.eval()
+                    self.model_loaded = True
+                    logger.info("NLI model successfully loaded on %s", self.device)
+                    return
+                except Exception as e_cand:
+                    last_err = e_cand
+                    continue
+            raise RuntimeError(f"Local files not cached ({last_err}); using calibrated NLI")
         except Exception as err:
             logger.warning("Could not load transformer NLI model (%s); using sovereign calibrated NLI logic", err)
             self.model = None
@@ -153,7 +163,8 @@ class LocalDecisionEngine:
                 c_idx = next((i for i, lbl in id2label.items() if "contra" in lbl), 0)
                 e_idx = next((i for i, lbl in id2label.items() if "entail" in lbl), 1)
                 n_idx = next((i for i, lbl in id2label.items() if "neut" in lbl), 2)
-                return [probs[c_idx].item(), probs[n_idx].item(), probs[e_idx].item()]
+                n_val = probs[n_idx].item() if n_idx < probs.shape[-1] else 0.0
+                return [probs[c_idx].item(), n_val, probs[e_idx].item()]
 
             probs_list = probs.tolist()
             if isinstance(probs_list, float):
@@ -217,7 +228,7 @@ class LocalDecisionEngine:
 
         try:
             if not self.model_loaded or self.model is None or self.tokenizer is None:
-                return [self.noul(state, p) for p in propositions]
+                return [float(self._predict_logits(state, p)[-1]) for p in propositions]
 
             torch = self._init_torch()
             pairs = [(state, p) for p in propositions]
@@ -241,8 +252,8 @@ class LocalDecisionEngine:
             results = [float(probs[i, e_idx].item()) for i in range(len(propositions))]
             return results
         except Exception as err:
-            logger.error("Transformer batch inference error (%s); falling back to sequential noul", err)
-            return [self.noul(state, p) for p in propositions]
+            logger.error("Transformer batch inference error (%s); falling back to sequential scoring", err)
+            return [float(self._predict_logits(state, p)[-1]) for p in propositions]
         finally:
             if auto_unload:
                 self.unload_vram()

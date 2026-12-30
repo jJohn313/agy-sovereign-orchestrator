@@ -5,22 +5,36 @@ and retrieves them with sub-5ms latency before turns, auto-unloading VRAM/RAM im
 """
 
 import os
-import gc
 import json
 import time
 import uuid
 import logging
 import re
 from typing import Dict, Any, List, Optional
-from qdrant_client import QdrantClient
-from qdrant_client.http.models import Distance, VectorParams, PointStruct
+try:
+    from qdrant_client import QdrantClient
+    from qdrant_client.http.models import Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue
+except ImportError:
+    QdrantClient = None  # type: ignore
+    Distance = VectorParams = PointStruct = Filter = FieldCondition = MatchValue = None  # type: ignore
 
 logger = logging.getLogger("agy.fix_ledger")
 
-QDRANT_PATH = os.path.expanduser("~/.local/share/mem0/qdrant")
+QDRANT_PATH = os.path.expanduser("~/.local/share/agy/fix_ledger_qdrant")
 COLLECTION_NAME = "troubleshooting_fixes"
-EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 VECTOR_DIM = 384
+
+
+def _load_hub_client():
+    import sys
+    bin_dir = os.path.expanduser("~/.local/bin")
+    if bin_dir not in sys.path:
+        sys.path.insert(0, bin_dir)
+    try:
+        import mem0_client
+        return mem0_client
+    except Exception:
+        return None
 
 
 class FixLedger:
@@ -28,10 +42,16 @@ class FixLedger:
 
     def __init__(self, qdrant_path: str = QDRANT_PATH):
         self.qdrant_path = qdrant_path
-        self._ensure_collection()
+        self._hub = _load_hub_client()
+        if self._hub is None:
+            self._ensure_collection()
 
     def _ensure_collection(self):
+        if QdrantClient is None:
+            return
+        client = None
         try:
+            os.makedirs(self.qdrant_path, exist_ok=True)
             client = QdrantClient(path=self.qdrant_path)
             existing = [c.name for c in client.get_collections().collections]
             if COLLECTION_NAME not in existing:
@@ -39,22 +59,23 @@ class FixLedger:
                     collection_name=COLLECTION_NAME,
                     vectors_config=VectorParams(size=VECTOR_DIM, distance=Distance.COSINE),
                 )
-            client.close()
         except Exception as e:
             logger.warning("Could not initialize Qdrant collection %s: %s", COLLECTION_NAME, e)
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def _embed_text(self, text: str) -> List[float]:
-        """Generate embedding on-demand and immediately drop the model to free RAM."""
-        from fastembed import TextEmbedding
-
-        embedder = TextEmbedding(model_name=EMBEDDING_MODEL)
-        try:
-            embeddings = list(embedder.embed([text]))
-            vector = embeddings[0].tolist()
-            return vector
-        finally:
-            del embedder
-            gc.collect()
+        """Generate embedding using shared thread-safe FastEmbed singleton."""
+        from retrieval import get_embedder
+        embedder = get_embedder()
+        if embedder is None:
+            raise RuntimeError("FastEmbed embedder unavailable")
+        embeddings = list(embedder.embed([text]))
+        return embeddings[0].tolist()
 
     def record_fix(
         self,
@@ -90,8 +111,23 @@ class FixLedger:
             "recorded_at": time.time(),
         }
 
+        if self._hub is not None:
+            ok = self._hub.record_fix_event({
+                "entry_type": "fix",
+                "domain": domain_clean,
+                "symptom": symptom_clean,
+                "root_cause": root_cause_clean,
+                "verified_fix": fix_clean,
+                "tags": tags or [domain_clean],
+            })
+            if ok:
+                logger.info("Recorded verified fix via mem0-hub [%s]: %s", domain_clean, symptom_clean[:60])
+                return True
+
+        client = None
         try:
             vector = self._embed_text(searchable_text)
+            os.makedirs(self.qdrant_path, exist_ok=True)
             client = QdrantClient(path=self.qdrant_path)
             client.upsert(
                 collection_name=COLLECTION_NAME,
@@ -103,12 +139,17 @@ class FixLedger:
                     )
                 ],
             )
-            client.close()
             logger.info("Recorded verified fix into ledger [%s]: %s", domain_clean, symptom_clean[:60])
             return True
         except Exception as e:
             logger.error("Failed to record fix in ledger: %s", e)
             return False
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def record_dead_end(
         self,
@@ -143,8 +184,23 @@ class FixLedger:
             "recorded_at": time.time(),
         }
 
+        if self._hub is not None:
+            ok = self._hub.record_fix_event({
+                "entry_type": "dead_end",
+                "domain": domain_clean,
+                "forbidden_approach": forbidden_clean,
+                "symptom": symptom_clean,
+                "root_cause": root_cause_clean,
+                "tags": tags or [domain_clean, "dead_end"],
+            })
+            if ok:
+                logger.info("Recorded proven dead-end via mem0-hub [%s]: %s", domain_clean, forbidden_clean[:60])
+                return True
+
+        client = None
         try:
             vector = self._embed_text(searchable_text)
+            os.makedirs(self.qdrant_path, exist_ok=True)
             client = QdrantClient(path=self.qdrant_path)
             client.upsert(
                 collection_name=COLLECTION_NAME,
@@ -156,12 +212,17 @@ class FixLedger:
                     )
                 ],
             )
-            client.close()
             logger.info("Recorded proven dead-end into ledger [%s]: %s", domain_clean, forbidden_clean[:60])
             return True
         except Exception as e:
             logger.error("Failed to record dead end in ledger: %s", e)
             return False
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def search_fixes(
         self,
@@ -176,23 +237,35 @@ class FixLedger:
         if not query or not query.strip():
             return []
 
-        try:
-            vector = self._embed_text(query.strip())
-            client = QdrantClient(path=self.qdrant_path)
-            
-            res = client.query_points(
-                collection_name=COLLECTION_NAME,
-                query=vector,
+        if self._hub is not None:
+            hub_hits = self._hub.search_fixes(
+                query.strip(),
+                domain=domain,
                 limit=limit,
                 score_threshold=score_threshold,
             )
-            client.close()
+            if hub_hits is not None:
+                return hub_hits
+
+        client = None
+        try:
+            vector = self._embed_text(query.strip())
+            client = QdrantClient(path=self.qdrant_path)
+            q_filter = None
+            if domain and Filter is not None:
+                q_filter = Filter(must=[FieldCondition(key="domain", match=MatchValue(value=domain.lower()))])
+
+            res = client.query_points(
+                collection_name=COLLECTION_NAME,
+                query=vector,
+                query_filter=q_filter,
+                limit=limit,
+                score_threshold=score_threshold,
+            )
 
             matches = []
             for hit in getattr(res, "points", []):
                 payload = hit.payload or {}
-                if domain and payload.get("domain", "").lower() != domain.lower():
-                    continue
                 matches.append({
                     "score": round(hit.score, 4),
                     "entry_type": payload.get("entry_type", "fix"),
@@ -207,6 +280,12 @@ class FixLedger:
         except Exception as e:
             logger.warning("Error searching fix ledger: %s", e)
             return []
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def format_directive(self, matches: List[Dict[str, Any]]) -> str:
         """Format matching fixes and dead-ends into authoritative directives."""
@@ -254,12 +333,12 @@ class FixLedger:
         """
         text = f"{user_prompt}\n{actions_summary}"
         
-        # Check for error/fix indicators
-        has_error = bool(re.search(r"\b(error|failed|exception|traceback|undefined|syntaxerror|bug|issue|broke)\b", text, re.I))
+        # Check for error/fix indicators (require technical context for dead-ends to avoid noisy triggers)
+        has_error = bool(re.search(r"\b(error|failed|exception|traceback|undefined|syntaxerror|bug|regression|crash)\b", text, re.I))
         has_solution = bool(re.search(r"\b(fixed|solved|resolved|solution|root cause|working now|patch|repaired)\b", text, re.I))
-        has_anti_pattern = bool(re.search(r"\b(don't|do not|never|avoid|forbidden|wrong approach|broken approach|dead end|anti-pattern|mistake)\b", text, re.I))
+        has_anti_pattern = bool(re.search(r"\b(forbidden|wrong approach|broken approach|dead end|anti-pattern)\b", text, re.I))
         
-        if not ((has_error and has_solution) or has_anti_pattern):
+        if not (has_error and (has_solution or has_anti_pattern)) and not has_anti_pattern:
             return None
 
         # Detect domain

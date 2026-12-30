@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from retrieval import TargetedVectorRetriever, CodebaseRetriever, Mem0Retriever, compute_jaccard_similarity
 
 class TestRetrievalMMR(unittest.TestCase):
@@ -35,7 +35,8 @@ class TestRetrievalMMR(unittest.TestCase):
             threshold=0.75
         )
 
-        result = retriever.retrieve("query", codebase_gate=1.0, mem0_gate=1.0)
+        with patch("retrieval.RepoIntelClient.format_repo_overview", return_value=""):
+            result = retriever.retrieve("query", codebase_gate=1.0, mem0_gate=1.0)
 
         # Total accepted chunks should be 4
         self.assertEqual(len(result["codebase_matches"]) + len(result["mem0_matches"]), 4)
@@ -153,7 +154,9 @@ class TestRetrievalMMR(unittest.TestCase):
             threshold=0.75
         )
 
-        result = retriever.retrieve("query", codebase_gate=1.0, mem0_gate=1.0)
+        with patch("retrieval.EphemeralScout.is_available", return_value=False), \
+             patch("retrieval.RepoIntelClient.format_repo_overview", return_value=""):
+            result = retriever.retrieve("query", codebase_gate=1.0, mem0_gate=1.0)
 
         self.assertEqual(result["codebase_matches"], [])
         self.assertEqual(result["mem0_matches"], [])

@@ -1,9 +1,85 @@
 import os
 import re
 import shlex
+import signal
 import subprocess
 import json
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SSH_ARG_FLAGS = frozenset({
+    "-p", "-i", "-o", "-l", "-L", "-R", "-D", "-c", "-m", "-F", "-E", "-w", "-b",
+    "-J", "-W", "-B", "-S", "-O", "-e", "-I",
+})
+_SUDO_ARG_FLAGS = frozenset({"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T"})
+
+
+def _strip_leading_env(tokens: List[str]) -> List[str]:
+    """Strip only leading KEY=VAL environment assignments."""
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    return tokens[idx:]
+
+
+def _ssh_positional_args(ssh_args: List[str]) -> List[str]:
+    """Return SSH positional arguments [user@host, remote_cmd...] skipping flags & flag values."""
+    filtered: List[str] = []
+    skip_next = False
+    for arg in ssh_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            continue
+        if arg in _SSH_ARG_FLAGS:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        filtered.append(arg)
+    return filtered
+
+
+def _split_tokens_safe(cmd: str) -> List[str]:
+    try:
+        return shlex.split(cmd, comments=True)
+    except ValueError:
+        return cmd.split()
+
+
+def _unwrap_command_tokens(tokens: List[str]) -> List[str]:
+    """Peel leading env vars and wrappers (sudo/doas/env/command/exec/bash -c/ssh)."""
+    cur = _strip_leading_env(tokens)
+    for _ in range(6):
+        if not cur:
+            return []
+        binary = os.path.basename(cur[0])
+        if binary in ("sudo", "doas") and len(cur) > 1:
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                flag = cur[idx]
+                idx += 2 if flag in _SUDO_ARG_FLAGS else 1
+            cur = _strip_leading_env(cur[idx:])
+            continue
+        if binary == "env" and len(cur) > 1:
+            idx = 1
+            while idx < len(cur) and (cur[idx].startswith("-") or _ENV_ASSIGN_RE.match(cur[idx])):
+                idx += 1
+            cur = cur[idx:]
+            continue
+        if binary in ("command", "exec", "nohup") and len(cur) > 1:
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                idx += 1
+            cur = _strip_leading_env(cur[idx:])
+            continue
+        if binary in ("bash", "sh", "zsh") and len(cur) > 2 and cur[1] in ("-c", "-lc"):
+            cur = _strip_leading_env(_split_tokens_safe(cur[2]))
+            continue
+        break
+    return cur
+
 
 class ExecTool:
     consecutive_eval_count: int = 0
@@ -26,73 +102,23 @@ class ExecTool:
 
     @staticmethod
     def is_inline_evaluator(cmd_str: str) -> bool:
-        # Check if the command is an inline evaluator wrapper (e.g. python -c, node -e, etc)
-        # We need to parse wrappers like sudo, ssh, bash -c.
-        try:
-            tokens = shlex.split(cmd_str)
-        except ValueError:
-            tokens = cmd_str.split()
-
-        return ExecTool._is_evaluator_tokens(tokens)
+        return ExecTool._is_evaluator_tokens(_split_tokens_safe(cmd_str))
 
     @staticmethod
     def _is_evaluator_tokens(tokens: list) -> bool:
-        if not tokens:
-            return False
-
-        # Strip environment variables
-        cmd_tokens = [t for t in tokens if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t)]
+        cmd_tokens = _unwrap_command_tokens(tokens)
         if not cmd_tokens:
             return False
 
         binary = os.path.basename(cmd_tokens[0])
 
-        # Unwrap sudo and doas
-        if binary in ("sudo", "doas") and len(cmd_tokens) > 1:
-            # Sudo might have flags, find the first non-flag
-            idx = 1
-            while idx < len(cmd_tokens) and cmd_tokens[idx].startswith("-"):
-                idx += 1
-            if idx < len(cmd_tokens):
-                return ExecTool._is_evaluator_tokens(cmd_tokens[idx:])
-
-        # Unwrap bash -c, sh -c, zsh -c
-        if binary in ("bash", "sh", "zsh") and len(cmd_tokens) > 2:
-            if cmd_tokens[1] == "-c":
-                inner_cmd = cmd_tokens[2]
-                try:
-                    inner_tokens = shlex.split(inner_cmd)
-                except ValueError:
-                    inner_tokens = inner_cmd.split()
-                return ExecTool._is_evaluator_tokens(inner_tokens)
-
-        # Unwrap ssh
+        # Unwrap ssh remote command
         if binary == "ssh" and len(cmd_tokens) > 1:
-            # Find the remote command, skip ssh flags
-            ssh_args = cmd_tokens[1:]
-            filtered_args = []
-            skip_next = False
-            for i, arg in enumerate(ssh_args):
-                if skip_next:
-                    skip_next = False
-                    continue
-                if arg in ("-p", "-i", "-o", "-l", "-L", "-R", "-D", "-c", "-m", "-F", "-E", "-w", "-b"):
-                    skip_next = True
-                    continue
-                if arg.startswith("-"):
-                    continue
-                filtered_args.append(arg)
-
-            # At this point, filtered_args should be [hostname, "command..."]
+            filtered_args = _ssh_positional_args(cmd_tokens[1:])
             if len(filtered_args) >= 2:
-                inner_cmd = filtered_args[1]
-                try:
-                    inner_tokens = shlex.split(inner_cmd)
-                except ValueError:
-                    inner_tokens = inner_cmd.split()
-                return ExecTool._is_evaluator_tokens(inner_tokens)
+                return ExecTool._is_evaluator_tokens(_split_tokens_safe(" ".join(filtered_args[1:])))
+            return False
 
-        # Check inline evaluators
         if binary in ("python", "python3", "node", "ruby", "perl"):
             if "-c" in cmd_tokens or "-e" in cmd_tokens:
                 return True
@@ -100,79 +126,56 @@ class ExecTool:
         return False
 
     @staticmethod
+    def _is_allowed_denylist_call(binary: str, args: List[str]) -> bool:
+        if binary not in ExecTool.ALLOWED_FLAGS:
+            return False
+        if binary == "man":
+            for i, arg in enumerate(args):
+                if arg == "-P" and i + 1 < len(args) and os.path.basename(args[i + 1]) == "cat":
+                    return True
+                if arg.startswith("-P") and len(arg) > 2 and os.path.basename(arg[2:]) == "cat":
+                    return True
+            return False
+        allowed_flags = ExecTool.ALLOWED_FLAGS[binary]
+        for arg in args:
+            if arg in allowed_flags:
+                return True
+            if "=" in arg and arg.split("=", 1)[0] in allowed_flags:
+                return True
+        return False
+
+    @staticmethod
     def is_interactive_command(cmd_str: str) -> Tuple[bool, str]:
-        # Split by &&, ||, ;, |, and newlines
-        segments = re.split(r"(?:&&|\|\||[;\n|])", cmd_str)
+        # Split on &&, ||, ;, \n, |, and single background & (not >& / &>)
+        segments = re.split(r"(?:&&|\|\||[;\n|]|(?<![>&])&(?![>&]))", cmd_str)
 
         for segment in segments:
             segment = segment.strip()
             if not segment:
                 continue
 
-            try:
-                tokens = shlex.split(segment)
-            except ValueError:
-                # Fallback on unclosed quotes or raw heredocs
-                tokens = segment.split()
+            # Also inspect command substitutions like $(vim)
+            for sub_match in re.finditer(r"\$\(([^)]+)\)", segment):
+                sub_blocked, sub_msg = ExecTool.is_interactive_command(sub_match.group(1))
+                if sub_blocked:
+                    return True, sub_msg
 
-            # Strip leading environment variable assignments (e.g., VAR=val cmd)
-            cmd_tokens = [t for t in tokens if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t)]
+            # Strip outer grouping parens e.g. "(top)"
+            cleaned_seg = segment.strip("() \t")
+            cmd_tokens = _unwrap_command_tokens(_split_tokens_safe(cleaned_seg))
             if not cmd_tokens:
                 continue
 
             binary = os.path.basename(cmd_tokens[0])
 
             if binary in ExecTool.DENYLIST:
-                allowed = False
-                if binary in ExecTool.ALLOWED_FLAGS:
-                    # Check if any of the allowed flags are present in the arguments
-                    allowed_flags = ExecTool.ALLOWED_FLAGS[binary]
-                    for arg in cmd_tokens[1:]:
-                        if arg in allowed_flags or any(arg.startswith(f) for f in allowed_flags):
-                            # Allow things like -P cat for man, or --filter for fzf
-                            # man -P cat -> arg is -P, which is in allowed_flags.
-                            allowed = True
-                            break
-                        # Also handle --filter=something
-                        if "=" in arg and arg.split("=")[0] in allowed_flags:
-                            allowed = True
-                            break
-
-                    # Handle man -P cat specifically if -P is not split
-                    if binary == "man" and "cat" in cmd_tokens and "-P" in cmd_tokens:
-                        allowed = True
-
-                if not allowed:
+                if not ExecTool._is_allowed_denylist_call(binary, cmd_tokens[1:]):
                     return True, f"Interactive command '{binary}' blocked. Must be run with non-interactive flags or export options."
 
             if binary == "ssh":
-                # Strip SSH flags (e.g. -p 22, -i key, -o StrictHostKeyChecking=no, -v, -T, -t)
-                # and check if a remote command string or heredoc payload is passed.
-                ssh_args = cmd_tokens[1:]
-
-                filtered_args = []
-                skip_next = False
-                for i, arg in enumerate(ssh_args):
-                    if skip_next:
-                        skip_next = False
-                        continue
-                    # Common ssh flags that take an argument
-                    if arg in ("-p", "-i", "-o", "-l", "-L", "-R", "-D", "-c", "-m", "-F", "-E", "-w", "-b"):
-                        skip_next = True
-                        continue
-                    # Flags that don't take an argument
-                    if arg.startswith("-"):
-                        # If it's a combined flag like -vT, we skip it
-                        continue
-                    filtered_args.append(arg)
-
-                # After filtering flags, the remaining arguments should be: [user@]hostname [command]
-                # We need at least 2 arguments remaining (hostname + command)
-                # Note: if heredoc is used (ssh host << EOF), the operator isn't in cmd_tokens
-                # but segment would look like "ssh host" and it's problematic if we don't look at original cmd_str.
-                # However, re.split splits on newlines and pipes. Heredoc '<<' might not be split.
-                # Let's check the raw segment for '<<'
-                if len(filtered_args) <= 1 and "<<" not in segment:
+                filtered_args = _ssh_positional_args(cmd_tokens[1:])
+                uncommented = re.sub(r"\s+#.*$", "", segment)
+                if len(filtered_args) <= 1 and "<<" not in uncommented:
                     return True, "Bare interactive SSH sessions are prohibited. Pass a remote command string or use heredoc: ssh host 'bash -s' << 'EOF' ... EOF"
 
         return False, ""
@@ -201,7 +204,7 @@ class ExecTool:
         }
 
         try:
-            res = subprocess.run(
+            proc = subprocess.Popen(
                 cmd_str,
                 shell=True,
                 cwd=cwd or os.getcwd(),
@@ -209,23 +212,32 @@ class ExecTool:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
                 env=HEADLESS_ENV,
+                start_new_session=True,
             )
+            try:
+                stdout_raw, stderr_raw = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.wait()
+                return json.dumps({"status": "err", "exit_code": -1, "error": f"Command timed out after {timeout} seconds"})
 
-            stdout_payload = res.stdout.strip()
-            error_payload = res.stderr.strip() or stdout_payload
+            stdout_payload = (stdout_raw or "").strip()
+            error_payload = (stderr_raw or "").strip() or stdout_payload
 
             if ExecTool.consecutive_eval_count >= 3:
                 warning_msg = "\n\n[SYSTEM WARNING: REPL micro-probing detected. Consolidate further exploratory probes into a single batch test script or proceed directly to the file edit.]"
                 stdout_payload += warning_msg
-                if res.returncode != 0:
+                if proc.returncode != 0:
                     error_payload += warning_msg
 
-            if res.returncode != 0:
+            if proc.returncode != 0:
                 return json.dumps({
                     "status": "err",
-                    "exit_code": res.returncode,
+                    "exit_code": proc.returncode,
                     "error": error_payload,
                     "stdout": stdout_payload
                 })
@@ -234,7 +246,5 @@ class ExecTool:
                     "status": "ok",
                     "stdout": stdout_payload
                 })
-        except subprocess.TimeoutExpired:
-            return json.dumps({"status": "err", "error": f"Command timed out after {timeout} seconds"})
         except Exception as e:
             return json.dumps({"status": "err", "error": str(e)})

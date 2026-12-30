@@ -6,13 +6,12 @@ import urllib.request
 import urllib.error
 import fcntl
 import time
+import re
 from contextlib import contextmanager
 from typing import List
 
-import re
-
 logger = logging.getLogger("agy.ephemeral_scout")
-LOCK_PATH = "/tmp/agy_qwen_scout.lock"
+LOCK_PATH = os.path.expanduser("~/.cache/agy/qwen_scout.lock")
 
 
 @contextmanager
@@ -20,10 +19,11 @@ def _acquire_qwen_lock(timeout: float = 3.0):
     """Ensure strictly single-instance execution of Qwen across AGY instances."""
     lock_file = None
     acquired = False
-    start_time = time.time()
+    start_time = time.monotonic()
     try:
+        os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
         lock_file = open(LOCK_PATH, "a+")
-        while time.time() - start_time < timeout:
+        while time.monotonic() - start_time < timeout:
             try:
                 fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
@@ -35,6 +35,9 @@ def _acquire_qwen_lock(timeout: float = 3.0):
             yield False
             return
         yield True
+    except OSError as e:
+        logger.warning("Could not acquire Qwen scout lock: %s", e)
+        yield False
     finally:
         if acquired and lock_file:
             try:
@@ -47,15 +50,12 @@ def _acquire_qwen_lock(timeout: float = 3.0):
             except Exception:
                 pass
 
-def compute_jaccard_similarity(text_a: str, text_b: str) -> float:
-    """Computes word-level Jaccard similarity between two strings."""
-    tokens_a = set(re.findall(r"\w+", text_a.lower()))
-    tokens_b = set(re.findall(r"\w+", text_b.lower()))
-    if not tokens_a or not tokens_b:
-        return 0.0
-    intersection = len(tokens_a & tokens_b)
-    union = len(tokens_a | tokens_b)
-    return intersection / union if union > 0 else 0.0
+
+def _tokenize_identifier(text: str) -> set:
+    """Split on path separators, snake_case, kebab-case, dots, and camelCase."""
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return set(re.findall(r"[a-z0-9]+", expanded.lower()))
+
 
 class EphemeralScout:
     """Two-tier localization scout with SLM for finding the correct files."""
@@ -65,28 +65,38 @@ class EphemeralScout:
         self.base_url = base_url
 
     def is_available(self) -> bool:
-        """Probe Ollama with 100ms timeout."""
+        """Probe Ollama with 100ms timeout and verify target model is installed."""
         try:
             req = urllib.request.Request(f"{self.base_url}/api/tags", method="GET")
             with urllib.request.urlopen(req, timeout=0.1) as response:
-                return response.status == 200
+                if response.status != 200:
+                    return False
+                data = json.loads(response.read().decode("utf-8"))
+                models = [m.get("name", "") for m in (data.get("models") or []) if isinstance(m, dict)]
+                return any(m == self.model_name or m.startswith(f"{self.model_name}:") for m in models)
         except Exception as e:
             logger.debug(f"Ollama not available: {e}")
             return False
 
     def _score_candidate(self, query: str, path: str) -> float:
-        """Weight basename higher than the full directory path."""
-        filename = os.path.basename(path)
-        return compute_jaccard_similarity(query, filename) * 2.0 + compute_jaccard_similarity(query, path)
+        """Weight basename higher than the full directory path (identifier-aware Jaccard)."""
+        q_tokens = _tokenize_identifier(query)
+        if not q_tokens:
+            return 0.0
+        base_tokens = _tokenize_identifier(os.path.basename(path))
+        path_tokens = _tokenize_identifier(path)
+        j_base = len(q_tokens & base_tokens) / len(q_tokens | base_tokens) if base_tokens else 0.0
+        j_path = len(q_tokens & path_tokens) / len(q_tokens | path_tokens) if path_tokens else 0.0
+        return j_base * 2.0 + j_path
 
     def _generate_candidates(self, query: str, cwd: str) -> List[str]:
         """Generate up to 15 candidates using cascading tiers."""
         candidates = set()
 
-        # Tier 1: git ls-files
+        # Tier 1: git ls-files (tracked + untracked non-ignored)
         try:
             res = subprocess.run(
-                ["git", "ls-files"],
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
                 cwd=cwd, capture_output=True, text=True, timeout=1.0
             )
             if res.returncode == 0 and res.stdout:
@@ -108,23 +118,31 @@ class EphemeralScout:
             except Exception as e:
                 logger.debug(f"rg --files failed: {e}")
 
-        # Tier 3: os.walk bounded
+        # Tier 3: bounded os.walk (max depth 4, max 2000 files)
         if not candidates:
             exclude_dirs = {".git", "node_modules", "target", "dist", ".venv", "__pycache__", ".cache", "build"}
+            base_depth = cwd.rstrip(os.sep).count(os.sep)
             for root, dirs, files in os.walk(cwd):
-                dirs[:] = [d for d in dirs if d not in exclude_dirs]
+                if root.rstrip(os.sep).count(os.sep) - base_depth >= 4:
+                    dirs[:] = []
+                else:
+                    dirs[:] = [d for d in dirs if d not in exclude_dirs]
                 for f in files:
                     rel_path = os.path.relpath(os.path.join(root, f), cwd)
                     candidates.add(rel_path)
+                    if len(candidates) >= 2000:
+                        break
+                if len(candidates) >= 2000:
+                    break
 
-        candidates_list = [c for c in candidates if c]
+        candidates_list = sorted(c for c in candidates if c)
 
         if len(candidates_list) <= 15:
             return candidates_list
 
-        # Score and sort if > 15
+        # Score and sort deterministically if > 15
         scored = [(c, self._score_candidate(query, c)) for c in candidates_list]
-        scored.sort(key=lambda x: x[1], reverse=True)
+        scored.sort(key=lambda x: (-x[1], x[0]))
         return [c for c, _ in scored[:15]]
 
     def purge_vram(self) -> None:
@@ -163,33 +181,37 @@ class EphemeralScout:
             "keep_alive": 0
         }
 
-        with _acquire_qwen_lock(timeout=3.0) as locked:
-            if not locked:
-                return []
+        try:
+            with _acquire_qwen_lock(timeout=3.0) as locked:
+                if not locked:
+                    return []
 
-            data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(
-                f"{self.base_url}/api/generate",
-                data=data,
-                headers={"Content-Type": "application/json"}
-            )
+                data = json.dumps(payload).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{self.base_url}/api/generate",
+                    data=data,
+                    headers={"Content-Type": "application/json"}
+                )
 
-            try:
-                with urllib.request.urlopen(req, timeout=2.5) as response:
-                    result = json.loads(response.read().decode("utf-8"))
+                try:
+                    with urllib.request.urlopen(req, timeout=2.5) as response:
+                        result = json.loads(response.read().decode("utf-8"))
+                        resp_obj = json.loads(result.get("response", "{}"))
+                        raw_targets = resp_obj.get("targets", []) if isinstance(resp_obj, dict) else []
+                        if not isinstance(raw_targets, list):
+                            return []
 
-                    resp_obj = json.loads(result.get("response", "{}"))
-                    slm_targets = resp_obj.get("targets", [])
-
-                    # Anti-hallucination filter
-                    authoritative_targets = [
-                        p for p in slm_targets
-                        if p in candidates and os.path.exists(os.path.join(cwd, p))
-                    ]
-
-                    return authoritative_targets
-            except Exception as e:
-                logger.warning(f"EphemeralScout resolution skipped or failed: {e}; falling back to standard discovery")
-                return []
-            finally:
-                self.purge_vram()
+                        seen = set()
+                        authoritative_targets = []
+                        for p in raw_targets:
+                            if isinstance(p, str) and p in candidates and p not in seen and os.path.exists(os.path.join(cwd, p)):
+                                seen.add(p)
+                                authoritative_targets.append(p)
+                                if len(authoritative_targets) >= 3:
+                                    break
+                        return authoritative_targets
+                finally:
+                    self.purge_vram()
+        except Exception as e:
+            logger.warning(f"EphemeralScout resolution skipped or failed: {e}; falling back to standard discovery")
+            return []

@@ -10,14 +10,29 @@ import sys
 import os
 import json
 import re
+import subprocess
 
 # Add orchestrator directory to python path
-ORCH_DIR = "/home/john/.config/agy/orchestrator"
+ORCH_DIR = os.path.dirname(os.path.abspath(__file__))
 if ORCH_DIR not in sys.path:
     sys.path.insert(0, ORCH_DIR)
 
 from daemon import DaemonClient
 from retrieval import TargetedVectorRetriever
+
+MEM0_BYPASS_TAGS = (
+    "mem0_bypass",
+    "zero_persistence",
+    "mem0 bypass",
+    "zero persistence",
+    "do not log this session",
+)
+
+
+def is_mem0_bypass(prompt: str) -> bool:
+    """Check whether the user prompt explicitly opted out of Mem0 persistence."""
+    prompt_lower = (prompt or "").lower()
+    return any(tag in prompt_lower for tag in MEM0_BYPASS_TAGS)
 
 
 def extract_user_request(raw_text: str) -> str:
@@ -30,25 +45,42 @@ def extract_user_request(raw_text: str) -> str:
     return raw_text.strip()
 
 
+def read_transcript_tail_lines(transcript_path: str, tail_bytes: int = 262144):
+    """Read trailing lines from a JSONL transcript without loading huge files eagerly."""
+    size = os.path.getsize(transcript_path)
+    with open(transcript_path, "rb") as f:
+        if size > tail_bytes:
+            f.seek(size - tail_bytes)
+            chunk = f.read()
+            nl = chunk.find(b"\n")
+            if nl != -1:
+                chunk = chunk[nl + 1:]
+        else:
+            chunk = f.read()
+    return chunk.decode("utf-8", errors="ignore").splitlines()
+
+
 def get_latest_user_prompt(transcript_path: str) -> str:
     """Read backwards from transcript to find the latest USER_INPUT."""
     if not transcript_path or not os.path.exists(transcript_path):
         return ""
     try:
-        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-        for line in reversed(lines):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                if '"USER_INPUT"' in line:
+        for lines_fn in (
+            lambda: read_transcript_tail_lines(transcript_path),
+            lambda: open(transcript_path, "r", encoding="utf-8", errors="ignore").read().splitlines(),
+        ):
+            for line in reversed(lines_fn()):
+                line = line.strip()
+                if not line or '"USER_INPUT"' not in line:
+                    continue
+                try:
                     data = json.loads(line)
-                    if data.get("type") == "USER_INPUT":
-                        content = data.get("content", "")
-                        return extract_user_request(content)
-            except Exception:
-                continue
+                    if isinstance(data, dict) and data.get("type") == "USER_INPUT":
+                        return extract_user_request(data.get("content", ""))
+                except Exception:
+                    continue
+            if os.path.getsize(transcript_path) <= 262144:
+                break
     except Exception:
         pass
     return ""
@@ -62,11 +94,13 @@ def main():
             return
 
         payload = json.loads(raw_input)
+        if not isinstance(payload, dict):
+            print(json.dumps({"injectSteps": []}))
+            return
+        invocation_num = int(payload.get("invocationNum") or 1)
     except Exception:
         print(json.dumps({"injectSteps": []}))
         return
-
-    invocation_num = payload.get("invocationNum", 1)
 
     # Only run DeBERTa gating on the initial model call for a user prompt (invocation 1)
     if invocation_num > 1:
@@ -74,8 +108,14 @@ def main():
         return
 
     transcript_path = payload.get("transcriptPath", "")
+    if not isinstance(transcript_path, str):
+        transcript_path = ""
     workspace_paths = payload.get("workspacePaths", [])
-    cwd = workspace_paths[0] if workspace_paths else os.getcwd()
+    cwd = (
+        workspace_paths[0]
+        if isinstance(workspace_paths, list) and workspace_paths and isinstance(workspace_paths[0], str)
+        else os.getcwd()
+    )
 
     user_prompt = get_latest_user_prompt(transcript_path)
     if not user_prompt:
@@ -83,24 +123,18 @@ def main():
         return
 
     try:
-        # Phase 1: DeBERTa Neural Gating via Daemon
+        # Phase 1: Single-session DeBERTa Neural Gating + Skill Routing + Fix Lookup
         client = DaemonClient()
-        client.ensure_daemon()
+        resp = client.pre_turn(user_prompt=user_prompt, cwd=cwd, fix_threshold=0.80)
 
-        resp = client.send_request({
-            "action": "gate_pre_turn",
-            "user_prompt": user_prompt,
-            "cwd": cwd,
-            "available_tools": ["git", "filesystem", "terminal", "codebase", "memory"],
-        })
-
-        scores = resp.get("scores", {}) if resp else {}
+        scores = resp.get("scores", {}) if isinstance(resp, dict) else {}
+        fix_directive = resp.get("fix_directive", "") if isinstance(resp, dict) else ""
+        skill_directive = resp.get("skill_directive", "") if isinstance(resp, dict) else ""
 
         # Phase 2: Targeted Vector Retrieval
         cb_gate = scores.get("needs_codebase_search", 0.0)
         mem_gate = scores.get("needs_user_memory", 0.0)
-        prompt_lower = user_prompt.lower()
-        if any(tag in prompt_lower for tag in ["mem0_bypass", "zero_persistence", "mem0 bypass", "zero persistence", "mem0 directive", "do not log this session"]):
+        if is_mem0_bypass(user_prompt):
             mem_gate = 0.0
 
         retrieval_text = ""
@@ -141,13 +175,13 @@ def main():
         if retrieval_text:
             directive_parts.append(retrieval_text)
 
-        # Phase 2.5: Episodic Troubleshooting Fix Retrieval
-        try:
-            fix_directive = client.query_fixes(user_prompt, threshold=0.80)
-            if fix_directive:
-                directive_parts.append(f"### Verified Prior Troubleshooting Solutions:\n{fix_directive}")
-        except Exception:
-            pass
+        # Phase 2.5: Episodic Troubleshooting Fix Retrieval (already fetched in pre_turn)
+        if fix_directive:
+            directive_parts.append(f"### Verified Prior Troubleshooting Solutions:\n{fix_directive}")
+
+        # Phase 2.6: Ephemeral Skill & Semi-Auto Playbook Routing (KV-cache safe)
+        if skill_directive:
+            directive_parts.append(skill_directive)
 
         # Detect Away / Headless / SSH Mode
         is_away = False
@@ -165,10 +199,25 @@ def main():
             is_away = True
             away_reasons.append("Prompt indicates user is stepping away / not at desk")
 
-        # 2. Super+Shift+H Headless mode flag
-        if os.path.exists("/tmp/headless_away_mode"):
+        # 2. Super+Shift+H Headless mode flag (prefer XDG_RUNTIME_DIR; accept /tmp only if owned by uid)
+        runtime_flag = (
+            os.path.join(os.environ["XDG_RUNTIME_DIR"], "headless_away_mode")
+            if os.environ.get("XDG_RUNTIME_DIR")
+            else ""
+        )
+        tmp_flag = "/tmp/headless_away_mode"
+        flag_path = None
+        if runtime_flag and os.path.exists(runtime_flag):
+            flag_path = runtime_flag
+        elif os.path.exists(tmp_flag):
+            try:
+                if os.stat(tmp_flag).st_uid == os.getuid():
+                    flag_path = tmp_flag
+            except OSError:
+                pass
+        if flag_path:
             is_away = True
-            away_reasons.append("Headless Away power-saving mode active (/tmp/headless_away_mode)")
+            away_reasons.append(f"Headless Away power-saving mode active ({flag_path})")
 
         # 3. All DPMS monitors off
         try:
@@ -190,7 +239,9 @@ def main():
             reasons_str = "; ".join(away_reasons)
             away_thread_id = None
             try:
-                sys.path.insert(0, "/home/john/Repositories/agy-voice-hub")
+                voice_hub_dir = os.path.expanduser("~/1_Projects/agy-voice-hub")
+                if os.path.isdir(voice_hub_dir) and voice_hub_dir not in sys.path:
+                    sys.path.insert(0, voice_hub_dir)
                 from agy_voice.discord_hub import get_or_create_workflow_thread
                 conv_tag = "session"
                 if transcript_path:

@@ -17,13 +17,14 @@ from datetime import datetime, timezone
 
 DB_PATH = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
 BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity-cli/brain")
-REAL_BIN = os.path.expanduser("~/.local/bin/agy-bin")
+REAL_BIN = os.getenv("AGY_ORIGINAL_BIN") or os.path.expanduser("~/.local/bin/agy-bin")
 
 def set_terminal_title(title):
-    """Set the terminal window title (e.g. Kitty, Alacritty, terminal)."""
+    """Set the terminal window title (strips control chars to prevent escape injection)."""
     try:
         if sys.stdout.isatty():
-            sys.stdout.write(f"\033]2;AGY - {title}\007")
+            safe = re.sub(r"[\x00-\x1f\x7f]", "", str(title))[:80]
+            sys.stdout.write(f"\033]2;AGY - {safe}\007")
             sys.stdout.flush()
     except Exception:
         pass
@@ -151,7 +152,7 @@ def load_conversations(enhance_titles=True):
         last_prompt = meaningful[-1] if meaningful else (user_prompts[-1] if user_prompts else "")
         first_prompt = meaningful[0] if meaningful else (user_prompts[0] if user_prompts else "")
 
-        title = db_title.strip()
+        title = (db_title or "").strip()
         if not title:
             if first_prompt:
                 title = first_prompt[:50] + ("..." if len(first_prompt) > 50 else "")
@@ -208,10 +209,11 @@ def update_conversation_title(cid, new_title):
         return False
     try:
         conn = sqlite3.connect(DB_PATH)
-        cur = conn.cursor()
-        cur.execute("UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", (new_title.strip(), cid))
-        conn.commit()
-        conn.close()
+        try:
+            with conn:
+                conn.execute("UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", (new_title.strip(), cid))
+        finally:
+            conn.close()
         return True
     except Exception as e:
         print(f"Error updating title: {e}", file=sys.stderr)
@@ -493,8 +495,8 @@ def interactive_selector_curses(stdscr, default_scope=None):
         elif ch in [ord('n'), ord('N')] and not search_query:
             return ("", "New Session")
         elif ch in [ord('c'), ord('C')] and not search_query:
-            if conversations:
-                return (conversations[0]["cid"], conversations[0]["title"])
+            if filtered:
+                return (filtered[0]["cid"], filtered[0]["title"])
             return ("", "New Session")
         elif ch in [ord('r'), ord('R')] and not search_query:
             if selected_idx > 0 and filtered and selected_idx - 1 < len(filtered):
@@ -559,6 +561,11 @@ def main():
             identifier = sys.argv[2]
             new_title = " ".join(sys.argv[3:])
             items = load_conversations()
+            cwd = os.getcwd()
+            in_study_folder = "studyvault" in cwd.lower() or "documents/obsidian/studyvault" in cwd.lower()
+            eff_scope = scope_flag or ("study" if in_study_folder else "projects")
+            if eff_scope != "all":
+                items = [it for it in items if (it.get("is_study") if eff_scope == "study" else not it.get("is_study"))]
             target_cid = None
             if identifier.isdigit():
                 idx = int(identifier) - 1

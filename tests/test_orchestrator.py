@@ -21,12 +21,13 @@ class TestJevClient(unittest.TestCase):
     """Test Jev System-1 Client behavior and fallbacks."""
 
     def test_fallback_when_no_api_key(self):
-        client = JevClient(api_key="")
-        scores = client.gate_pre_turn(
-            user_prompt="Run tests",
-            cwd="/home/john",
-            available_tools=["git", "terminal"],
-        )
+        with patch("jev_client._load_config_env"), patch.dict(os.environ, {}, clear=True):
+            client = JevClient(api_key="")
+            scores = client.gate_pre_turn(
+                user_prompt="Run tests",
+                cwd="/home/john",
+                available_tools=["git", "terminal"],
+            )
         self.assertEqual(scores, FALLBACK_PRE_GATING)
         self.assertEqual(scores["needs_git"], 1.0)
         self.assertEqual(scores["needs_filesystem"], 1.0)
@@ -35,19 +36,21 @@ class TestJevClient(unittest.TestCase):
         self.assertEqual(scores["needs_user_memory"], 0.0)
 
     def test_post_turn_fallback_when_no_api_key(self):
-        client = JevClient(api_key="")
-        scores = client.filter_post_turn(
-            user_prompt="Fix bug",
-            agent_actions_summary="Fixed typo in file",
-        )
+        with patch("jev_client._load_config_env"), patch.dict(os.environ, {}, clear=True):
+            client = JevClient(api_key="")
+            scores = client.filter_post_turn(
+                user_prompt="Fix bug",
+                agent_actions_summary="Fixed typo in file",
+            )
         self.assertEqual(scores, FALLBACK_POST_GATING)
         self.assertEqual(scores["is_durable_knowledge"], 0.0)
 
-    @patch("requests.post")
-    def test_successful_pre_gating(self, mock_post):
+    @patch("urllib.request.urlopen")
+    def test_successful_pre_gating(self, mock_urlopen):
+        import json
         mock_resp = MagicMock()
-        mock_resp.raise_for_status.return_value = None
-        mock_resp.json.return_value = {
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.read.return_value = json.dumps({
             "predictions": {
                 "needs_git": 0.92,
                 "needs_filesystem": 0.88,
@@ -55,8 +58,8 @@ class TestJevClient(unittest.TestCase):
                 "needs_codebase_search": 0.72,
                 "needs_user_memory": 0.35,
             }
-        }
-        mock_post.return_value = mock_resp
+        }).encode("utf-8")
+        mock_urlopen.return_value = mock_resp
 
         client = JevClient(api_key="test-key")
         scores = client.gate_pre_turn("git status", "/home/john", ["git", "filesystem"])
@@ -66,10 +69,9 @@ class TestJevClient(unittest.TestCase):
         self.assertAlmostEqual(scores["needs_codebase_search"], 0.72)
         self.assertAlmostEqual(scores["needs_user_memory"], 0.35)
 
-    @patch("requests.post")
-    def test_timeout_fallback(self, mock_post):
-        import requests
-        mock_post.side_effect = requests.Timeout("Connection timed out after 1.5s")
+    @patch("urllib.request.urlopen")
+    def test_timeout_fallback(self, mock_urlopen):
+        mock_urlopen.side_effect = TimeoutError("Connection timed out after 1.5s")
 
         client = JevClient(api_key="test-key", timeout=1.5)
         scores = client.gate_pre_turn("Inspect code", "/home/john", ["git"])
@@ -104,7 +106,8 @@ class TestTargetedVectorRetrieval(unittest.TestCase):
         mock_mem.search.assert_not_called()
 
         # 2. Gates above 0.5: queries executed and filtered
-        res2 = retriever.retrieve("query", codebase_gate=0.6, mem0_gate=0.8)
+        with patch("retrieval.RepoIntelClient.format_repo_overview", return_value=""):
+            res2 = retriever.retrieve("query", codebase_gate=0.6, mem0_gate=0.8)
         self.assertEqual(len(res2["codebase_matches"]), 1)
         self.assertEqual(len(res2["mem0_matches"]), 1)
         # Note: In the latest version, "Relevant Durable Memory" and "Relevant Codebase Workspaces"
@@ -147,7 +150,8 @@ class TestPostTurnHook(unittest.TestCase):
         mock_jev.filter_post_turn.return_value = {"is_durable_knowledge": 0.80}
 
         hook = PostTurnHook(jev_client=mock_jev)
-        hook._commit_memory = MagicMock()
+        hook._consolidate_and_commit_memory = MagicMock()
+        hook.detect_changes_and_reindex = MagicMock(return_value={"mode": "git", "reindexed": False})
 
         res = hook.process_turn_completion(
             user_prompt="What is 2 + 2?",
@@ -155,14 +159,15 @@ class TestPostTurnHook(unittest.TestCase):
         )
         self.assertEqual(res["durable_score"], 0.80)
         self.assertFalse(res["committed"])
-        hook._commit_memory.assert_not_called()
+        hook._consolidate_and_commit_memory.assert_not_called()
 
     def test_commit_when_score_gt_085(self):
         mock_jev = MagicMock(spec=JevClient)
         mock_jev.filter_post_turn.return_value = {"is_durable_knowledge": 0.95}
 
         hook = PostTurnHook(jev_client=mock_jev)
-        hook._commit_memory = MagicMock(return_value=True)
+        hook._consolidate_and_commit_memory = MagicMock(return_value=True)
+        hook.detect_changes_and_reindex = MagicMock(return_value={"mode": "git", "reindexed": False})
 
         res = hook.process_turn_completion(
             user_prompt="Always use uv instead of pip in this repo",
@@ -170,7 +175,7 @@ class TestPostTurnHook(unittest.TestCase):
         )
         self.assertEqual(res["durable_score"], 0.95)
         self.assertTrue(res["committed"])
-        hook._commit_memory.assert_called_once()
+        hook._consolidate_and_commit_memory.assert_called_once()
 
 
 class TestOrchestratorEscalationLoop(unittest.TestCase):

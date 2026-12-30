@@ -44,21 +44,29 @@ def minify_tool_schema(
 
     # Keys we want to explicitly retain in any object (including tools and parameters)
     # Plus 'name' for the top-level tool definition.
-    retained_keys = {"name", "type", "properties", "required", "enum", "items", "default"}
+    retained_keys = {
+        "name", "type", "properties", "required", "enum", "items", "default",
+        "$defs", "$ref", "anyOf", "oneOf", "allOf", "additionalProperties",
+        "format", "minimum", "maximum", "const",
+    }
 
     for key, value in tool_def.items():
         if key in retained_keys:
-            if key == "properties" and isinstance(value, dict):
-                minified_props = {}
-                for prop_name, prop_val in value.items():
-                    minified_props[prop_name] = minify_tool_schema(
-                        prop_val, exempt_tools=exempt_tools, is_exempt=is_exempt
-                    )
-                minified[key] = minified_props
-            elif key == "items" and isinstance(value, dict):
+            if key in ("properties", "$defs") and isinstance(value, dict):
+                minified[key] = {
+                    prop_name: minify_tool_schema(prop_val, exempt_tools=exempt_tools, is_exempt=is_exempt)
+                    for prop_name, prop_val in value.items()
+                }
+            elif key in ("items", "additionalProperties") and isinstance(value, dict):
                 minified[key] = minify_tool_schema(
                     value, exempt_tools=exempt_tools, is_exempt=is_exempt
                 )
+            elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+                minified[key] = [
+                    minify_tool_schema(item, exempt_tools=exempt_tools, is_exempt=is_exempt)
+                    if isinstance(item, dict) else item
+                    for item in value
+                ]
             else:
                 minified[key] = value
         elif key == "description":
@@ -69,12 +77,9 @@ def minify_tool_schema(
                     truncated = truncate_description(value)
                     if truncated:
                         minified[key] = truncated
-        elif key == "parameters" and isinstance(value, dict):
-            # Special case for top-level tool 'parameters' which holds the schema
+        elif key in ("parameters", "inputSchema") and isinstance(value, dict):
             minified[key] = minify_tool_schema(
                 value, exempt_tools=exempt_tools, is_exempt=is_exempt
             )
-
-    return minified
 
     return minified

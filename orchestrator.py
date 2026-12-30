@@ -15,13 +15,14 @@ import json
 import logging
 import hashlib
 import subprocess
-from typing import Dict, Any, List, Optional, Callable, Tuple, Union
+from typing import Dict, Any, List, Optional, Callable, Union
 
 from daemon import DaemonClient
 from jev_client import JevClient
 from retrieval import TargetedVectorRetriever
-from meta_tools import LocalToolRegistry, PONYTAIL_SCHEMA
+from meta_tools import LocalToolRegistry
 from post_turn_hook import PostTurnHook
+from hook_pre_invocation import is_mem0_bypass
 from sanitizer import fold_log_output, strip_ansi, find_first_anchor
 from exec_tool import ExecTool
 
@@ -30,7 +31,6 @@ logger = logging.getLogger("agy.orchestrator")
 JEV_TOOL_MOUNT_THRESHOLD = 0.60
 DEFAULT_MAX_ESCALATIONS = 2
 FRONTIER_MAX_ESCALATIONS = 4
-MAX_ESCALATIONS_PER_TURN = DEFAULT_MAX_ESCALATIONS
 
 # Static invariant system directive for prefix cache locking
 STATIC_SYSTEM_DIRECTIVE = (
@@ -105,7 +105,7 @@ class AdaptiveOutputEngine:
         if any(k in p for k in analytical_keywords) and not any(k in p for k in ["fix", "implement", "patch"]):
             return (
                 "\n[Adaptive Directive - Analytical Mode]\n"
-                "Provide thorough, slide-by-step rigorous explanations. "
+                "Provide thorough, step-by-step rigorous explanations. "
                 "Focus on architectural mechanics, trade-offs, concrete technical proofs, and systems design. "
                 "Do NOT truncate or compress prose."
             )
@@ -169,8 +169,8 @@ class PromptPrefixStabilizer:
         elif isinstance(data, (list, tuple, set)):
             # Recursively process items
             processed = [PromptPrefixStabilizer.canonicalize_for_cache(x) for x in data]
-            # Sort lists of scalar types (e.g. paths, script names)
-            if all(isinstance(x, (str, int, float)) for x in processed):
+            # Sort lists only when all elements share the same exact scalar type
+            if processed and len({type(x) for x in processed}) == 1 and isinstance(processed[0], (str, int, float)) and not isinstance(processed[0], bool):
                 return sorted(processed)
             return processed
         return data
@@ -253,10 +253,10 @@ class PromptPrefixStabilizer:
                     text=True,
                     timeout=2.0,
                 )
-                raw = status_res.stdout.strip()
+                raw = status_res.stdout.rstrip("\r\n")
                 if raw:
                     lines = raw.splitlines()
-                    state["dirty_files"] = [line[3:].strip() for line in lines[:50]]
+                    state["dirty_files"] = [line[3:].strip() for line in lines[:50] if len(line) > 3]
                     state["raw_porcelain"] = "\n".join(lines[:50])
         except Exception as e:
             state["error"] = f"Failed to inspect workspace state: {e}"
@@ -358,17 +358,15 @@ class AgyOrchestrator:
         if call.name == "ponytail":
             return json.dumps({"status": "ok", "mode": "enforced", "diff_policy": "minimal"})
 
-        # Dispatch shell/terminal commands to ExecTool
-        if call.name in ("run_command", "bash", "terminal", "terminal_action") or "command" in call.arguments or "cmd" in call.arguments:
+        # Dispatch shell/terminal commands strictly for explicit shell tool names
+        if call.name in ("run_command", "bash", "terminal", "terminal_action"):
             cmd_str = call.arguments.get("command") or call.arguments.get("cmd")
             if not cmd_str:
-                return fold_log_output(json.dumps({"status": "err", "error": "No command provided to shell tool"}), exit_code=1)
+                return json.dumps({"status": "err", "exit_code": 1, "error": "No command provided to shell tool"})
             cwd = call.arguments.get("cwd")
-            raw_result = ExecTool.execute_shell(cmd_str, cwd=cwd)
-            return fold_log_output(raw_result, exit_code=0)
+            return ExecTool.execute_shell(cmd_str, cwd=cwd)
 
-        raw_result = json.dumps({"status": "executed", "tool": call.name, "args": call.arguments})
-        return fold_log_output(raw_result, exit_code=0)
+        return json.dumps({"status": "executed", "tool": call.name, "args": call.arguments})
 
     def fold_historical_tool_output(self, tool_name: str, raw_content: str, max_chars: int = 250) -> str:
         """
@@ -401,9 +399,10 @@ class AgyOrchestrator:
                 # Extract primary failure line
                 summary = lines[anchor_idx].strip()
             else:
-                # Clean success: take first meaningful line
-                non_empty = [l.strip() for l in lines if l.strip()]
-                summary = non_empty[0] if non_empty else "Success"
+                # Clean success: take first meaningful line only if JSON didn't set summary
+                if not summary:
+                    non_empty = [l.strip() for l in lines if l.strip()]
+                    summary = non_empty[0] if non_empty else "Success"
 
         # Enforce character cap
         if len(summary) > max_chars:
@@ -458,10 +457,11 @@ class AgyOrchestrator:
         execute_tool: Optional[Callable[[ToolCall], str]] = None,
         system_message: Optional[Dict[str, str]] = None,
         max_escalations: Optional[int] = None,
+        max_steps: int = 25,
     ) -> Dict[str, Any]:
         """
         Phase 3: Frontier Model Execution & Meta-Tool Loop.
-        Enforces scalable turn escalations (2 for scout/default, 4 for frontier models).
+        Enforces scalable turn escalations (2 for scout/default, 4 for frontier models) and max_steps cap.
         """
         if call_frontier_model is None:
             def _dummy_frontier_model(messages, tools, context):
@@ -472,6 +472,7 @@ class AgyOrchestrator:
             execute_tool = self._default_tool_executor
 
         escalation_limit = max_escalations if max_escalations is not None else DEFAULT_MAX_ESCALATIONS
+        active_tools = list(active_tools)
 
         messages = []
         if system_message:
@@ -481,7 +482,7 @@ class AgyOrchestrator:
         mutated_paths: List[str] = []
         escalation_count = 0
 
-        while True:
+        for _step in range(max_steps):
             outbound_messages = self.serialize_messages_for_frontier(messages)
 
             response = call_frontier_model(
@@ -500,39 +501,53 @@ class AgyOrchestrator:
                     "escalation_count": escalation_count,
                 }
 
-            for call in response.tool_calls:
+            # Append assistant message ONCE per turn so parallel tool calls stay valid
+            messages.append(response.message)
+
+            for idx, call in enumerate(response.tool_calls):
                 if isinstance(call, dict):
-                    c_name = call.get("name")
-                    c_args = call.get("arguments", {})
-                    c_id = call.get("id", "call_id")
+                    fn_block = call.get("function") if isinstance(call.get("function"), dict) else None
+                    c_name = fn_block.get("name") if fn_block else call.get("name")
+                    raw_args = fn_block.get("arguments", {}) if fn_block else call.get("arguments", {})
+                    if isinstance(raw_args, str):
+                        try:
+                            c_args = json.loads(raw_args) if raw_args.strip() else {}
+                        except Exception:
+                            c_args = {}
+                    elif isinstance(raw_args, dict):
+                        c_args = raw_args
+                    else:
+                        c_args = {}
+                    c_id = call.get("id", f"call_{idx}")
                     call_obj = ToolCall(name=c_name, arguments=c_args, call_id=c_id)
                 else:
                     call_obj = call
+                    if isinstance(call_obj.arguments, str):
+                        try:
+                            call_obj.arguments = json.loads(call_obj.arguments) if call_obj.arguments.strip() else {}
+                        except Exception:
+                            call_obj.arguments = {}
 
                 if call_obj.name == "enable_capability":
                     cap_name = call_obj.arguments.get("capability")
 
-                    # Turn escalation limit: default 2 (Scout) / 4 (Frontier models)
                     if escalation_count >= escalation_limit:
                         logger.warning("Hard escalation limit reached (%d/%d).", escalation_count, escalation_limit)
-                        messages.append(response.message)
                         messages.append({
                             "role": "tool",
                             "tool_call_id": call_obj.id,
                             "name": "enable_capability",
                             "content": json.dumps({"error": f"Maximum escalation limit ({escalation_limit}) reached for this turn."}),
                         })
-                        break
+                        continue
 
                     escalation_count += 1
-                    # Dispatcher with autonomous installation (Fix 7)
                     new_schemas, result_meta = self.registry.resolve_or_install(cap_name)
 
                     if new_schemas:
                         for s in new_schemas:
                             if s not in active_tools:
                                 active_tools.append(s)
-                        # Re-sort dynamic tools alphabetically to preserve prefix cache
                         invariant_names = ("ponytail", "enable_capability")
                         invariants = [t for t in active_tools if t.get("name") in invariant_names]
                         dynamic = sorted([t for t in active_tools if t.get("name") not in invariant_names], key=lambda x: x.get("name", ""))
@@ -543,31 +558,46 @@ class AgyOrchestrator:
                     else:
                         executed_actions.append(f"Escalation failed: {cap_name} ({result_meta.get('error')})")
 
-                    messages.append(response.message)
                     messages.append({
                         "role": "tool",
                         "tool_call_id": call_obj.id,
                         "name": "enable_capability",
                         "content": json.dumps(result_meta),
                     })
-                    # Resume turn with updated tools
-                    break
                 else:
                     raw_result = execute_tool(call_obj)
-                    folded_result = fold_log_output(raw_result, exit_code=0)
+                    exit_code = 0
+                    if isinstance(raw_result, str) and raw_result.lstrip().startswith("{"):
+                        try:
+                            parsed = json.loads(raw_result)
+                            if isinstance(parsed, dict) and isinstance(parsed.get("exit_code"), int):
+                                exit_code = parsed["exit_code"]
+                        except Exception:
+                            pass
+                    folded_result = fold_log_output(raw_result, exit_code=exit_code)
                     executed_actions.append(f"Executed tool {call_obj.name}")
 
                     if "path" in call_obj.arguments and call_obj.name in ("write_file", "edit_file"):
                         mutated_paths.append(call_obj.arguments["path"])
                         ExecTool.reset_eval_counter()
 
-                    messages.append(response.message)
                     messages.append({
                         "role": "tool",
                         "tool_call_id": call_obj.id,
                         "name": call_obj.name,
                         "content": folded_result,
                     })
+
+        logger.warning("Agent loop hit max_steps (%d).", max_steps)
+        return {
+            "final_content": f"[Loop stopped after reaching max_steps={max_steps}]",
+            "messages": messages,
+            "active_tools": active_tools,
+            "executed_actions": executed_actions,
+            "mutated_paths": mutated_paths,
+            "escalation_count": escalation_count,
+            "limit_reached": True,
+        }
 
     def process_turn(
         self,
@@ -611,7 +641,7 @@ class AgyOrchestrator:
 
         # Phase 2: Targeted Vector Retrieval
         codebase_gate = pre_scores.get("needs_codebase_search", 0.0)
-        mem0_gate = pre_scores.get("needs_user_memory", 0.0)
+        mem0_gate = 0.0 if is_mem0_bypass(user_prompt) else pre_scores.get("needs_user_memory", 0.0)
 
         target_model = (os.environ.get("AGY_MODEL") or "").lower()
         is_frontier = (
@@ -750,6 +780,7 @@ def main():
 
     # Use dynamic paths instead of hardcoded home paths
     home_dir = os.path.expanduser("~")
+    tui_bin = os.path.join(home_dir, ".gemini", "antigravity-cli", "bin", "agy-tui")
     manager_path = os.path.join(home_dir, ".gemini", "antigravity-cli", "bin", "agy_manager.py")
     orig_bin_fallback = os.path.join(home_dir, ".local", "bin", "agy-bin")
     orig_bin = os.getenv("AGY_ORIGINAL_BIN", "")
@@ -762,9 +793,11 @@ def main():
     python_bin = sys.executable or "/usr/bin/python3"
 
     if not args:
-        if is_interactive and os.path.exists(manager_path):
+        if is_interactive and os.access(tui_bin, os.X_OK):
+            os.execv(tui_bin, [tui_bin, "select"])
+        elif is_interactive and os.path.exists(manager_path):
             os.execv(python_bin, [python_bin, manager_path, "select"])
-        elif orig_bin and os.path.exists(orig_bin):
+        elif orig_bin and os.access(orig_bin, os.X_OK):
             os.execv(orig_bin, [orig_bin])
         else:
             # Fallback when no args are provided and the original binary is missing
@@ -778,11 +811,14 @@ def main():
         return
 
     subcmd = args[0]
+    if subcmd in ("select", "-s", "--select", "list", "ls", "--list", "rename", "title", "prune", "idea", "ideas") and os.access(tui_bin, os.X_OK):
+        os.execv(tui_bin, [tui_bin] + args)
+        return
     if subcmd in ("select", "-s", "--select", "list", "ls", "--list", "rename", "title", "auto-titles", "titles") and os.path.exists(manager_path):
         os.execv(python_bin, [python_bin, manager_path] + args)
         return
 
-    if subcmd in ("-n", "--new") and os.path.exists(orig_bin):
+    if subcmd in ("-n", "--new") and os.access(orig_bin, os.X_OK):
         os.execv(orig_bin, [orig_bin] + args[1:])
         return
 
@@ -800,18 +836,15 @@ def main():
         project_name = "study-vault" if ("studyvault" in cwd.lower() or "documents/obsidian/studyvault" in cwd.lower()) else "default-cli-project"
 
         # Forward directly to original agy binary in non-interactive print mode
-        if orig_bin and os.path.exists(orig_bin):
+        if orig_bin and os.access(orig_bin, os.X_OK):
             proc = subprocess.run(
                 [orig_bin, "--output-format", "text", "--project", project_name],
                 input=raw_prompt,
                 text=True,
-                capture_output=True,
             )
-            if proc.returncode != 0:
-                sys.stderr.write(proc.stderr)
-                sys.exit(proc.returncode)
-            sys.stdout.write(proc.stdout)
-            sys.exit(0)
+            sys.exit(proc.returncode)
+        sys.stderr.write("Error: original 'agy' binary not found or not executable for 'exec'.\n")
+        sys.exit(1)
 
 
     json_output = False

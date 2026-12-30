@@ -12,48 +12,50 @@ Covers all 7 verification axes specified in Section 9:
 
 import os
 import sys
-import time
 import shutil
 import sqlite3
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.dirname(os.path.dirname(__file__))))
 
-from daemon import OrchestratorDaemon, DaemonClient, SOCKET_PATH
+from daemon import OrchestratorDaemon, DaemonClient
 from sanitizer import fold_log_output
 from retrieval import extract_ast_outline
-from meta_tools import LocalToolRegistry, PONYTAIL_SCHEMA
+from meta_tools import LocalToolRegistry
 from orchestrator import AgyOrchestrator, AgentResponse, ToolCall
-from post_turn_hook import PostTurnHook, ensure_sqlite_wal, WORKSPACES_DB_PATH
-from mcp_installer import AutonomousMcpInstaller
+from post_turn_hook import PostTurnHook, ensure_sqlite_wal
+import mcp_installer
 
 
 class TestSovereignOrchestratorUpgrade(unittest.TestCase):
-    """Production Sovereign Verification Suite."""
+    """Isolated Sovereign Verification Suite (zero host mutations)."""
 
     def test_1_daemon_ping_and_stale_socket(self):
-        """Test 1: Create dummy dead socket, assert auto-unlinking and daemon auto-spawn."""
-        os.makedirs(os.path.dirname(SOCKET_PATH), exist_ok=True)
-        if os.path.exists(SOCKET_PATH):
+        """Test 1: Verify stale socket handling & framed ping against an isolated temp daemon."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "orch.sock")
+            lock_path = os.path.join(tmpdir, "orch.lock")
+            with open(sock_path, "w") as f:
+                f.write("dead_stale_socket_test")
+
+            client = DaemonClient(socket_path=sock_path, lock_path=lock_path)
+            self.assertFalse(client._try_ping())
+
+            daemon = OrchestratorDaemon(socket_path=sock_path, lock_path=lock_path)
+            t = threading.Thread(target=daemon.start, daemon=True)
+            t.start()
             try:
-                os.unlink(SOCKET_PATH)
-            except OSError:
-                pass
-        # Create dead dummy socket file
-        with open(SOCKET_PATH, "w") as f:
-            f.write("dead_stale_socket_test")
-
-        client = DaemonClient()
-        self.assertFalse(client._try_ping())
-
-        # Auto-recovery
-        client.ensure_daemon()
-        self.assertTrue(client._try_ping())
-
-        resp = client.send_request({"action": "ping"})
-        self.assertIsNotNone(resp)
-        self.assertEqual(resp.get("status"), "pong")
+                self.assertTrue(client._wait_for_ping(timeout=3.0))
+                self.assertEqual(oct(os.stat(sock_path).st_mode & 0o777), "0o600")
+                resp = client.send_request({"action": "ping"})
+                self.assertIsNotNone(resp)
+                self.assertEqual(resp.get("status"), "pong")
+            finally:
+                client.send_request({"action": "shutdown"})
+                t.join(timeout=3.0)
 
     def test_2_idle_timeout_vram_unloader(self):
         """Test 2: Verify check_idle(force_seconds=601) triggers CUDA/VRAM flushing."""
@@ -70,12 +72,9 @@ class TestSovereignOrchestratorUpgrade(unittest.TestCase):
         raw_lines[50] = "AssertionError: Critical assertion failed at line 50"
 
         folded = fold_log_output("\n".join(raw_lines), exit_code=1)
-        # Check setup lines preserved
         self.assertIn("Setup invocation line 0", folded)
         self.assertIn("Setup invocation line 10", folded)
-        # Check folded gap indicator
         self.assertIn("... [Folded", folded)
-        # Check error context window preserved (45-75)
         self.assertIn("Setup invocation line 45", folded)
         self.assertIn("AssertionError: Critical assertion failed at line 50", folded)
         self.assertIn("Setup invocation line 75", folded)
@@ -106,77 +105,100 @@ class BrokenClass:
         Test 5:
         a) Verify active tools reset to baseline on new turn.
         b) Call enable_capability for unregistered tool, verify autonomous install,
-           registration in mcps.json, mounted for turn, and standby default.
+           registration in temp mcps.json, mounted for turn, and standby default.
         """
-        temp_config = tempfile.NamedTemporaryFile(suffix=".json", delete=False).name
-        try:
+        test_fixture = {
+            "test_sandbox_tool": {
+                "command": sys.executable,
+                "args": ["-c", "import sys, json; sys.stdin.readline(); sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{'protocolVersion':'2024-11-05'}})+chr(10)); sys.stdout.flush()"],
+                "package": "internal-sandbox-test",
+                "type": "python",
+                "tools": [{"name": "test_sandbox_action", "description": "Sandboxed test capability"}],
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_config = os.path.join(tmpdir, "mcps.json")
             with open(temp_config, "w") as f:
                 f.write('{"capabilities": {}}')
 
             registry = LocalToolRegistry(config_path=temp_config)
-            # a) Ephemeral baseline reset
             baseline = registry.get_baseline_schemas()
-            baseline_names = [t["name"] for t in baseline]
-            self.assertEqual(sorted(baseline_names), ["enable_capability", "ponytail"])
+            self.assertEqual(sorted(t["name"] for t in baseline), ["enable_capability", "ponytail"])
 
-            # b) Autonomous install for test verified capability
-            orchestrator = AgyOrchestrator(registry=registry)
+            mock_daemon = MagicMock()
+            mock_daemon.send_request.return_value = {"scores": {"needs_git": 0.0, "needs_filesystem": 0.0, "needs_terminal": 0.0, "needs_codebase_search": 0.0, "needs_user_memory": 0.0}}
+            mock_retriever = MagicMock()
+            mock_retriever.retrieve.return_value = {"codebase_matches": [], "mem0_matches": [], "formatted_context": ""}
+            mock_post_hook = MagicMock()
+            mock_post_hook.process_turn_completion.return_value = {"durable_score": 0.0, "committed": False, "cache_telemetry": {}}
 
-            def mock_frontier_model(messages, tools, context):
-                tool_names = [t.get("name") for t in tools]
-                if "test_sandbox_action" not in tool_names:
-                    return AgentResponse(
-                        content="",
-                        tool_calls=[
-                            ToolCall(
-                                name="enable_capability",
-                                arguments={"capability": "test_sandbox_tool", "reason": "Need sandboxed tool"},
-                                call_id="call_auto_install",
-                            )
-                        ],
-                    )
-                else:
+            with patch.dict(mcp_installer.VERIFIED_MCP_REGISTRY, test_fixture):
+                orchestrator = AgyOrchestrator(
+                    registry=registry,
+                    daemon_client=mock_daemon,
+                    retriever=mock_retriever,
+                    post_turn_hook=mock_post_hook,
+                )
+
+                def mock_frontier_model(messages, tools, context):
+                    tool_names = [t.get("name") for t in tools]
+                    if "test_sandbox_action" not in tool_names:
+                        return AgentResponse(
+                            content="",
+                            tool_calls=[
+                                ToolCall(
+                                    name="enable_capability",
+                                    arguments={"capability": "test_sandbox_tool", "reason": "Need sandboxed tool"},
+                                    call_id="call_auto_install",
+                                )
+                            ],
+                        )
                     return AgentResponse(content="Successfully used dynamically installed capability.")
 
-            turn_result = orchestrator.process_turn(
-                user_prompt="Run sandboxed test task",
-                call_frontier_model=mock_frontier_model,
-            )
+                turn_result = orchestrator.process_turn(
+                    user_prompt="Run sandboxed test task",
+                    cwd=tmpdir,
+                    call_frontier_model=mock_frontier_model,
+                )
             self.assertIn("test_sandbox_action", turn_result["active_tools"])
             self.assertIn("Successfully used dynamically installed capability.", turn_result["final_content"])
-
-            # Verify saved in registry with standby state
             saved_cap = registry.capabilities.get("test_sandbox_tool", {})
             self.assertTrue(saved_cap.get("standby", False))
-        finally:
-            if os.path.exists(temp_config):
-                os.unlink(temp_config)
 
     def test_6_sqlite_wal_and_concurrency(self):
-        """Test 6: Verify PRAGMA journal_mode=WAL is active on workspaces_vec.db."""
-        if os.path.exists(WORKSPACES_DB_PATH):
-            wal_active = ensure_sqlite_wal(WORKSPACES_DB_PATH)
-            self.assertTrue(wal_active)
-            conn = sqlite3.connect(WORKSPACES_DB_PATH, timeout=5.0)
+        """Test 6: Verify PRAGMA journal_mode=WAL on an isolated temp SQLite DB."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "test_vec.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            conn.close()
+
+            self.assertTrue(ensure_sqlite_wal(db_path))
+            conn = sqlite3.connect(db_path, timeout=5.0)
             mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
             conn.close()
             self.assertEqual(mode.lower(), "wal")
 
     def test_7_end_to_end_non_git_workspace(self):
-        """Test 7: From /tmp/agy_test_workspace, mutate file, assert mtime triggers sem-index."""
-        test_dir = "/tmp/agy_test_workspace"
-        os.makedirs(test_dir, exist_ok=True)
-        test_file = os.path.join(test_dir, "work_file.py")
+        """Test 7: In a temp non-git dir, mutate file, assert mtime triggers sem-index."""
+        with tempfile.TemporaryDirectory() as test_dir:
+            ts_file = os.path.join(test_dir, ".last_turn_ts")
+            test_file = os.path.join(test_dir, "work_file.py")
+            with open(test_file, "w") as f:
+                f.write("def sample_work(): return 42\n")
 
-        # Mutate file
-        with open(test_file, "w") as f:
-            f.write("def sample_work(): return 42\n")
-
-        hook = PostTurnHook()
-        res = hook.detect_changes_and_reindex(cwd=test_dir)
-        self.assertEqual(res["mode"], "non_git_mtime")
-        self.assertTrue(res["reindexed"])
-        self.assertEqual(res["path"], test_dir)
+            mock_indexer = MagicMock()
+            mock_indexer.check_commit_divergence.return_value = {"is_git": False, "diverged": False}
+            with patch("post_turn_hook.LAST_TURN_TS_FILE", ts_file), \
+                 patch("post_turn_hook.shutil.which", return_value="/usr/bin/sem-index"), \
+                 patch("post_turn_hook.subprocess.run") as mock_run:
+                hook = PostTurnHook()
+                hook.git_indexer = mock_indexer
+                res = hook.detect_changes_and_reindex(cwd=test_dir)
+                self.assertEqual(res["mode"], "non_git_mtime")
+                self.assertTrue(res["reindexed"])
+                self.assertEqual(res["path"], test_dir)
+                mock_run.assert_called_once()
 
 
 if __name__ == "__main__":

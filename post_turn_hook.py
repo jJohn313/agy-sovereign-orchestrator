@@ -8,21 +8,23 @@ Features:
 
 import os
 import sys
+import json
 import time
 import shutil
 import sqlite3
+import tempfile
 import subprocess
 import logging
-from pathlib import Path
+from contextlib import closing
 from typing import Dict, Any, List, Optional
 from jev_client import JevClient
 from meta_tools import LocalToolRegistry
 from code_indexer import IncrementalGitIndexer
+from retrieval import WORKSPACES_DB_PATH, get_local_mem0_memory
 
 logger = logging.getLogger("agy.post_turn_hook")
 
 DURABLE_KNOWLEDGE_THRESHOLD = 0.85
-WORKSPACES_DB_PATH = os.path.expanduser("~/.cache/workspaces_vec.db")
 LAST_TURN_TS_FILE = os.path.expanduser("~/.cache/agy/last_turn_ts")
 
 
@@ -31,11 +33,10 @@ def ensure_sqlite_wal(db_path: str = WORKSPACES_DB_PATH) -> bool:
     if not os.path.exists(db_path):
         return False
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0)
-        mode = conn.execute("PRAGMA journal_mode = WAL;").fetchone()[0]
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        conn.close()
-        return mode.lower() == "wal"
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+            mode = conn.execute("PRAGMA journal_mode = WAL;").fetchone()[0]
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            return mode.lower() == "wal"
     except Exception as e:
         logger.warning("Could not set WAL pragma on %s: %s", db_path, e)
         return False
@@ -48,15 +49,35 @@ class PostTurnHook:
         self,
         jev_client: Optional[JevClient] = None,
         registry: Optional[LocalToolRegistry] = None,
-        user_id: str = "john",
+        user_id: Optional[str] = None,
     ):
         self._custom_jev = jev_client is not None
-        self.jev_client = jev_client or JevClient()
-        self.registry = registry or LocalToolRegistry()
-        self.user_id = user_id
+        self._jev_client = jev_client
+        self._registry = registry
+        self.user_id = user_id or os.getenv("MEM0_USER", "john")
         self._memory = None
         self.git_indexer = IncrementalGitIndexer(WORKSPACES_DB_PATH)
         ensure_sqlite_wal(WORKSPACES_DB_PATH)
+
+    @property
+    def jev_client(self) -> JevClient:
+        if self._jev_client is None:
+            self._jev_client = JevClient()
+        return self._jev_client
+
+    @jev_client.setter
+    def jev_client(self, value: JevClient):
+        self._jev_client = value
+
+    @property
+    def registry(self) -> LocalToolRegistry:
+        if self._registry is None:
+            self._registry = LocalToolRegistry()
+        return self._registry
+
+    @registry.setter
+    def registry(self, value: LocalToolRegistry):
+        self._registry = value
 
     def dispatch_async_reindex(self, repo_path: str, reason: str = "") -> bool:
         """
@@ -99,46 +120,22 @@ class PostTurnHook:
 
     def _get_memory(self):
         if self._memory is None:
-            os.environ["MEM0_TELEMETRY"] = "false"
-            os.environ["TOKENIZERS_PARALLELISM"] = "false"
-            try:
-                from mem0 import Memory
-                mem_config = {
-                    "vector_store": {
-                        "provider": "qdrant",
-                        "config": {
-                            "path": os.path.expanduser("~/.local/share/mem0/qdrant"),
-                            "collection_name": "agent_memories",
-                            "embedding_model_dims": 384,
-                        },
-                    },
-                    "history_db_path": os.path.expanduser("~/.local/share/mem0/history.db"),
-                    "embedder": {
-                        "provider": "fastembed",
-                        "config": {"model": "BAAI/bge-small-en-v1.5"},
-                    },
-                    "llm": {
-                        "provider": "openai",
-                        "config": {"api_key": "dummy-local-key"},
-                    },
-                    "version": "v1.1",
-                }
-                self._memory = Memory.from_config(mem_config)
-            except Exception as e:
-                logger.warning("Could not instantiate direct Mem0 client: %s", e)
-                self._memory = None
+            self._memory = get_local_mem0_memory(include_history_and_llm=True)
         return self._memory
 
     def _commit_memory(self, text: str) -> bool:
-        """Commit memory to Mem0 via direct API or mem0-cli fallback."""
-        memory = self._get_memory()
-        if memory:
-            try:
-                memory.add(text, user_id=self.user_id, infer=False)
-                logger.info("Committed durable memory to Mem0: %s", text)
+        """Commit memory to Mem0 via shared Moonveil hub client (offline outbox safe)."""
+        try:
+            bin_dir = os.path.expanduser("~/.local/bin")
+            if bin_dir not in sys.path:
+                sys.path.insert(0, bin_dir)
+            import mem0_client
+            res = mem0_client.add(text, user_id=self.user_id, scope="global")
+            if res.get("status") in ("ok", "duplicate", "queued_offline"):
+                logger.info("Committed durable memory (%s): %s", res.get("status"), text)
                 return True
-            except Exception as err:
-                logger.error("Direct Mem0 commit failed: %s", err)
+        except Exception as err:
+            logger.warning("mem0_client commit failed: %s", err)
 
         try:
             res = subprocess.run(
@@ -164,48 +161,60 @@ class PostTurnHook:
         - Entailment (> 0.75): Already fully captured -> skip duplicate insertion.
         - Otherwise: Normal commit.
         """
-        memory = self._get_memory()
-        if not memory:
-            return self._commit_memory(text)
+        try:
+            bin_dir = os.path.expanduser("~/.local/bin")
+            if bin_dir not in sys.path:
+                sys.path.insert(0, bin_dir)
+            import mem0_client
+            results = mem0_client.search(text, user_id=self.user_id, limit=3)
+            candidates = results.get("results", []) if isinstance(results, dict) else (results or [])
+            high_conf = [c for c in candidates if c.get("score", 0.0) >= 0.80 and not c.get("offline")]
+            memory = None
+            _use_hub = True
+        except Exception:
+            _use_hub = False
+            memory = self._get_memory()
+            if not memory:
+                return self._commit_memory(text)
 
         try:
-            try:
-                results = memory.search(text, filters={"user_id": self.user_id}, limit=3)
-            except Exception:
-                results = memory.search(text, user_id=self.user_id, limit=3)
-
-            candidates = results.get("results", []) if isinstance(results, dict) else (results or [])
-            high_conf = [c for c in candidates if c.get("score", 0.0) >= 0.80]
+            if not _use_hub:
+                try:
+                    results = memory.search(text, filters={"user_id": self.user_id}, limit=3)
+                except Exception:
+                    results = memory.search(text, user_id=self.user_id, limit=3)
+                candidates = results.get("results", []) if isinstance(results, dict) else (results or [])
+                high_conf = [c for c in candidates if c.get("score", 0.0) >= 0.80]
 
             if high_conf:
                 from daemon import DaemonClient
                 client = DaemonClient()
-                for cand in high_conf:
-                    cand_id = cand.get("id")
-                    cand_text = cand.get("memory", "")
-                    if not cand_id or not cand_text:
-                        continue
-
-                    # Evaluate contradiction: does new fact supersede or contradict the candidate?
-                    contra_resp = client.send_request({
-                        "action": "noul",
-                        "state": f"New established invariant: {text}",
-                        "proposition": f"Old recorded fact: {cand_text}. This old fact is now superseded or contradicted."
+                valid_cands = [
+                    (c.get("id"), c.get("memory", ""))
+                    for c in high_conf
+                    if c.get("id") and c.get("memory", "")
+                ]
+                for cand_id, cand_text in valid_cands:
+                    props = [
+                        f"Old recorded fact: {cand_text}. This old fact is now superseded or contradicted by: {text}",
+                        f"Existing knowledge '{cand_text}' already completely captures: {text}",
+                    ]
+                    batch_resp = client.send_request({
+                        "action": "noul_batch",
+                        "state": f"New statement: {text}\nExisting knowledge: {cand_text}",
+                        "propositions": props,
                     })
-                    contra_score = float(contra_resp.get("result", 0.0)) if contra_resp else 0.0
-
-                    # Evaluate entailment: is new fact already fully satisfied?
-                    entail_resp = client.send_request({
-                        "action": "noul",
-                        "state": f"Existing verified knowledge: {cand_text}",
-                        "proposition": f"New statement: {text}. This is already completely captured in existing knowledge."
-                    })
-                    entail_score = float(entail_resp.get("result", 0.0)) if entail_resp else 0.0
+                    scores = batch_resp.get("results", [0.0, 0.0]) if batch_resp else [0.0, 0.0]
+                    contra_score = float(scores[0]) if len(scores) > 0 else 0.0
+                    entail_score = float(scores[1]) if len(scores) > 1 else 0.0
 
                     if contra_score > 0.70:
                         logger.info("Memory Janitor: Contradiction detected (%.2f). Deleting superseded memory [%s]: %s", contra_score, cand_id, cand_text[:60])
                         try:
-                            memory.delete(cand_id)
+                            if _use_hub:
+                                mem0_client.delete(cand_id)
+                            else:
+                                memory.delete(cand_id)
                         except Exception as del_err:
                             logger.warning("Could not delete superseded memory: %s", del_err)
                     elif entail_score > 0.75:
@@ -240,45 +249,98 @@ class PostTurnHook:
                 )
                 self.dispatch_async_reindex(toplevel, reason="commit_divergence")
                 if shutil.which("sem-index"):
-                    subprocess.run(["sem-index", toplevel], capture_output=True)
+                    try:
+                        subprocess.run(["sem-index", toplevel], capture_output=True, timeout=15)
+                    except subprocess.TimeoutExpired:
+                        logger.warning("sem-index timed out for %s", toplevel)
                 return {"mode": "git", "reindexed": True, "path": toplevel, "reason": "commit_divergence"}
 
             # If commit is up-to-date, check if working tree has dirty modifications
-            status_res = subprocess.run(
-                ["git", "status", "--porcelain"],
-                cwd=target_dir,
-                capture_output=True,
-                text=True,
-            )
+            try:
+                status_res = subprocess.run(
+                    ["git", "status", "--porcelain"],
+                    cwd=target_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except subprocess.TimeoutExpired:
+                return {"mode": "git", "reindexed": False, "path": toplevel, "reason": "git_timeout"}
             if status_res.stdout.strip():
                 if shutil.which("sem-index"):
                     logger.info("Git modifications detected in %s; triggering sem-index", toplevel)
-                    subprocess.run(["sem-index", toplevel], capture_output=True)
+                    try:
+                        subprocess.run(["sem-index", toplevel], capture_output=True, timeout=15)
+                    except subprocess.TimeoutExpired:
+                        logger.warning("sem-index timed out for %s", toplevel)
                 else:
                     logger.warning("Git modifications detected in %s, but 'sem-index' is not in PATH.", toplevel)
                 return {"mode": "git", "reindexed": True, "path": toplevel, "reason": "dirty_worktree"}
             return {"mode": "git", "reindexed": False, "path": toplevel}
 
         # 2. Non-Git Workspace (mtime detection)
+        # Never walk $HOME or / recursively (avoids FUSE/rclone/NFS mounts & massive trees)
+        home_dir = os.path.abspath(os.path.expanduser("~"))
+        if target_dir in (home_dir, "/"):
+            return {"mode": "non_git_mtime", "reindexed": False, "path": target_dir, "reason": "skipped_home_or_root"}
+
         os.makedirs(os.path.dirname(LAST_TURN_TS_FILE), exist_ok=True)
-        last_ts = 0.0
+        ts_map: Dict[str, float] = {}
         if os.path.exists(LAST_TURN_TS_FILE):
             try:
                 with open(LAST_TURN_TS_FILE, "r", encoding="utf-8") as f:
-                    last_ts = float(f.read().strip())
+                    raw_ts = f.read().strip()
+                if raw_ts.startswith("{"):
+                    parsed = json.loads(raw_ts)
+                    if isinstance(parsed, dict):
+                        ts_map = {str(k): float(v) for k, v in parsed.items()}
+                elif raw_ts:
+                    ts_map[target_dir] = float(raw_ts)
             except Exception:
-                last_ts = 0.0
+                ts_map = {}
+        last_ts = ts_map.get(target_dir, 0.0)
+
+        def _save_ts(ts_val: float):
+            ts_map[target_dir] = ts_val
+            tmp_path = None
+            try:
+                ts_dir = os.path.dirname(os.path.abspath(LAST_TURN_TS_FILE))
+                os.makedirs(ts_dir, exist_ok=True)
+                with tempfile.NamedTemporaryFile("w", dir=ts_dir, delete=False, encoding="utf-8") as tf:
+                    json.dump(ts_map, tf)
+                    tmp_path = tf.name
+                os.replace(tmp_path, LAST_TURN_TS_FILE)
+            except Exception:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
         max_mtime = 0.0
+        skip_dirs = {"__pycache__", "node_modules", "venv", "target", "dist", "build"}
         try:
-            for root, dirs, files in os.walk(target_dir):
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+            root_dev = os.lstat(target_dir).st_dev
+            for root, dirs, files in os.walk(target_dir, followlinks=False):
+                kept_dirs = []
+                for d in dirs:
+                    if d.startswith(".") or d in skip_dirs:
+                        continue
+                    dpath = os.path.join(root, d)
+                    try:
+                        # Stay on the same filesystem (skips FUSE/rclone/NFS mounts)
+                        if os.path.ismount(dpath) or os.lstat(dpath).st_dev != root_dev:
+                            continue
+                    except OSError:
+                        continue
+                    kept_dirs.append(d)
+                dirs[:] = kept_dirs
                 for fname in files:
                     if fname.startswith("."):
                         continue
                     fpath = os.path.join(root, fname)
                     try:
-                        mtime = os.path.getmtime(fpath)
+                        mtime = os.lstat(fpath).st_mtime
                         if mtime > max_mtime:
                             max_mtime = mtime
                     except OSError:
@@ -289,25 +351,20 @@ class PostTurnHook:
         current_time = time.time()
         # If files were modified after last_ts, or first turn in non-git dir
         if max_mtime > last_ts or last_ts == 0.0:
-            try:
-                with open(LAST_TURN_TS_FILE, "w", encoding="utf-8") as f:
-                    f.write(str(current_time))
-            except Exception:
-                pass
+            _save_ts(current_time)
 
             if shutil.which("sem-index"):
                 logger.info("Non-Git workspace changes detected via mtime in %s; triggering sem-index", target_dir)
-                subprocess.run(["sem-index", target_dir], capture_output=True)
+                try:
+                    subprocess.run(["sem-index", target_dir], capture_output=True, timeout=15)
+                except subprocess.TimeoutExpired:
+                    logger.warning("sem-index timed out for %s", target_dir)
             else:
                 logger.warning("Non-Git workspace changes detected via mtime in %s, but 'sem-index' is not installed or not in PATH.", target_dir)
 
             return {"mode": "non_git_mtime", "reindexed": True, "path": target_dir}
 
-        try:
-            with open(LAST_TURN_TS_FILE, "w", encoding="utf-8") as f:
-                f.write(str(current_time))
-        except Exception:
-            pass
+        _save_ts(current_time)
         return {"mode": "non_git_mtime", "reindexed": False, "path": target_dir}
 
     def _record_cache_telemetry(self, session_id: str, current_hash: str) -> Dict[str, Any]:
@@ -319,68 +376,58 @@ class PostTurnHook:
         }
 
         try:
-            conn = sqlite3.connect(WORKSPACES_DB_PATH, timeout=5.0)
-            with conn:
-                # Initialize table if it doesn't exist
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS prefix_cache_sessions (
-                        session_id TEXT PRIMARY KEY,
-                        last_prefix_cache_hash TEXT,
-                        total_turns INTEGER DEFAULT 0,
-                        cache_hits INTEGER DEFAULT 0,
-                        cache_busts INTEGER DEFAULT 0,
-                        updated_at REAL
-                    );
-                """)
+            os.makedirs(os.path.dirname(os.path.abspath(WORKSPACES_DB_PATH)), exist_ok=True)
+            with closing(sqlite3.connect(WORKSPACES_DB_PATH, timeout=5.0)) as conn:
+                conn.execute("PRAGMA busy_timeout = 5000;")
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS prefix_cache_sessions (
+                            session_id TEXT PRIMARY KEY,
+                            last_prefix_cache_hash TEXT,
+                            total_turns INTEGER DEFAULT 0,
+                            cache_hits INTEGER DEFAULT 0,
+                            cache_busts INTEGER DEFAULT 0,
+                            updated_at REAL
+                        );
+                    """)
 
-                # Get current session state
-                row = conn.execute(
-                    "SELECT last_prefix_cache_hash, total_turns, cache_hits, cache_busts FROM prefix_cache_sessions WHERE session_id = ?",
-                    (session_id,)
-                ).fetchone()
+                    row = conn.execute(
+                        "SELECT last_prefix_cache_hash, total_turns, cache_hits, cache_busts FROM prefix_cache_sessions WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()
 
-                if row:
-                    last_hash, total_turns, cache_hits, cache_busts = row
-                    turn_idx = total_turns + 1
-
-                    if last_hash is not None:
-                        if current_hash == last_hash:
-                            cache_hits += 1
-                            telemetry["cache_hit"] = True
-                            logger.debug("[CACHE HIT] Prefix invariant preserved: %s", current_hash[:12])
-                        else:
-                            cache_busts += 1
-                            telemetry["cache_hit"] = False
-                            logger.warning("[CACHE BUST] Prefix divergence at turn %d! %s -> %s", turn_idx, last_hash[:12], current_hash[:12])
+                    if row:
+                        last_hash, total_turns, cache_hits, cache_busts = row
+                        turn_idx = total_turns + 1
+                        if last_hash is not None:
+                            if current_hash == last_hash:
+                                cache_hits += 1
+                                telemetry["cache_hit"] = True
+                                logger.debug("[CACHE HIT] Prefix invariant preserved: %s", current_hash[:12])
+                            else:
+                                cache_busts += 1
+                                telemetry["cache_hit"] = False
+                                logger.warning("[CACHE BUST] Prefix divergence at turn %d! %s -> %s", turn_idx, last_hash[:12], current_hash[:12])
+                        total_turns += 1
                     else:
-                        telemetry["cache_hit"] = False
+                        total_turns = 1
+                        cache_hits = 0
+                        cache_busts = 0
 
-                    total_turns += 1
-                else:
-                    last_hash = None
-                    total_turns = 1
-                    cache_hits = 0
-                    cache_busts = 0
-                    turn_idx = 1
-                    telemetry["cache_hit"] = False
+                    if total_turns > 1:
+                        telemetry["session_hit_rate"] = round(cache_hits / (total_turns - 1), 4)
 
-                # Calculate session hit rate (Turn 1 is baseline and cannot be a cache hit)
-                if total_turns > 1:
-                    telemetry["session_hit_rate"] = round(cache_hits / (total_turns - 1), 4)
-                else:
-                    telemetry["session_hit_rate"] = 0.0
-
-                # Update session state
-                conn.execute("""
-                    INSERT INTO prefix_cache_sessions (session_id, last_prefix_cache_hash, total_turns, cache_hits, cache_busts, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(session_id) DO UPDATE SET
-                        last_prefix_cache_hash=excluded.last_prefix_cache_hash,
-                        total_turns=excluded.total_turns,
-                        cache_hits=excluded.cache_hits,
-                        cache_busts=excluded.cache_busts,
-                        updated_at=excluded.updated_at
-                """, (session_id, current_hash, total_turns, cache_hits, cache_busts, time.time()))
+                    conn.execute("""
+                        INSERT INTO prefix_cache_sessions (session_id, last_prefix_cache_hash, total_turns, cache_hits, cache_busts, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(session_id) DO UPDATE SET
+                            last_prefix_cache_hash=excluded.last_prefix_cache_hash,
+                            total_turns=excluded.total_turns,
+                            cache_hits=excluded.cache_hits,
+                            cache_busts=excluded.cache_busts,
+                            updated_at=excluded.updated_at
+                    """, (session_id, current_hash, total_turns, cache_hits, cache_busts, time.time()))
 
         except Exception as e:
             logger.warning("Failed to record cache telemetry: %s", e)
@@ -415,8 +462,8 @@ class PostTurnHook:
         change_info = self.detect_changes_and_reindex(cwd=cwd)
 
         # 3. Downstream Jev/NLI Write Filter (via IPC daemon if available and not custom mocked)
-        prompt_lower = user_prompt.lower()
-        if any(tag in prompt_lower for tag in ["mem0_bypass", "zero_persistence", "mem0 bypass", "zero persistence", "mem0 directive", "do not log this session"]):
+        from hook_pre_invocation import is_mem0_bypass
+        if is_mem0_bypass(user_prompt):
             return {
                 "durable_score": 0.0,
                 "committed": False,
@@ -425,7 +472,7 @@ class PostTurnHook:
                 "cache_telemetry": cache_telemetry,
             }
 
-        durable_score = 0.0
+        durable_score: Optional[float] = None
         if not self._custom_jev:
             try:
                 from daemon import DaemonClient
@@ -440,12 +487,12 @@ class PostTurnHook:
             except Exception:
                 pass
 
-        if durable_score == 0.0:
+        if durable_score is None:
             scores = self.jev_client.filter_post_turn(
                 user_prompt=user_prompt,
                 agent_actions_summary=actions_summary,
             )
-            durable_score = scores.get("is_durable_knowledge", 0.0)
+            durable_score = float(scores.get("is_durable_knowledge", 0.0))
 
         result = {
             "durable_score": durable_score,

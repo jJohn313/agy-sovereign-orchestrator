@@ -3,6 +3,12 @@ import os
 from exec_tool import ExecTool
 
 class TestBashGuard(unittest.TestCase):
+    def setUp(self):
+        ExecTool.reset_eval_counter()
+
+    def tearDown(self):
+        ExecTool.reset_eval_counter()
+
     def test_interactive_binary_blocking(self):
         blocked_cmds = [
             "rofi",

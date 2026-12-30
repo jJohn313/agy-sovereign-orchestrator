@@ -1,0 +1,258 @@
+"""Regression tests covering verified critical and high-severity audit fixes."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, os.path.abspath(os.path.dirname(os.path.dirname(__file__))))
+
+from code_indexer import IncrementalGitIndexer
+from daemon import DaemonClient, OrchestratorDaemon
+from exec_tool import ExecTool
+from hook_post_invocation import inspect_recent_transcript
+import hook_pre_invocation
+import invoke_argon
+from mcp_installer import AutonomousMcpInstaller
+from orchestrator import AgentResponse, AgyOrchestrator, PromptPrefixStabilizer, ToolCall
+from repo_intel_client import RepoIntelClient
+from sanitizer import fold_log_output
+from schema_minifier import minify_tool_schema
+import skill_router
+
+
+class TestAuditRegressions(unittest.TestCase):
+    def setUp(self):
+        ExecTool.reset_eval_counter()
+
+    def tearDown(self):
+        ExecTool.reset_eval_counter()
+
+    def test_schema_minifier_retains_defs_refs_and_input_schema(self):
+        schema = {
+            "name": "create_runtime",
+            "description": "Creates a runtime with nested definition references and schema combinators.",
+            "inputSchema": {
+                "type": "object",
+                "$defs": {
+                    "Runtime": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string", "description": "Runtime identifier name."}},
+                    }
+                },
+                "properties": {
+                    "runtime": {"$ref": "#/$defs/Runtime"},
+                    "mode": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+                "additionalProperties": False,
+            },
+        }
+        out = minify_tool_schema(schema)
+        self.assertIn("inputSchema", out)
+        self.assertIn("$defs", out["inputSchema"])
+        self.assertEqual(out["inputSchema"]["properties"]["runtime"]["$ref"], "#/$defs/Runtime")
+        self.assertIn("anyOf", out["inputSchema"]["properties"]["mode"])
+        self.assertIs(out["inputSchema"]["additionalProperties"], False)
+
+    def test_orchestrator_shell_allowlist_and_multi_tool_history(self):
+        orch = AgyOrchestrator(daemon_client=MagicMock(), retriever=MagicMock(), post_turn_hook=MagicMock())
+        # Arbitrary tool name with 'command' arg must NOT execute shell
+        res = orch._default_tool_executor(ToolCall("db_record", {"command": "echo PWNED"}))
+        self.assertNotIn("PWNED\n", res)
+        parsed = json.loads(res)
+        self.assertEqual(parsed["status"], "executed")
+
+        # Parallel tool calls including enable_capability: single assistant msg, every tool_call_id answered
+        calls_seen = {"n": 0}
+        def model(messages, tools, context):
+            calls_seen["n"] += 1
+            if calls_seen["n"] == 1:
+                return AgentResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall("enable_capability", {"capability": "git"}, call_id="c1"),
+                        ToolCall("custom_noop", {"x": 1}, call_id="c2"),
+                    ],
+                )
+            return AgentResponse(content="done")
+
+        loop = orch.run_agent_loop("hi", [], {}, call_frontier_model=model, execute_tool=lambda c: '{"status":"ok"}')
+        assistant_msgs = [m for m in loop["messages"] if m.get("role") == "assistant"]
+        tool_ids = [m.get("tool_call_id") for m in loop["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(assistant_msgs), 1)
+        self.assertEqual(tool_ids, ["c1", "c2"])
+
+    def test_orchestrator_fold_json_summary_and_mixed_list_and_max_steps(self):
+        orch = AgyOrchestrator(daemon_client=MagicMock(), retriever=MagicMock(), post_turn_hook=MagicMock())
+        folded = json.loads(orch.fold_historical_tool_output("t", '{"status":"ok","summary":"Clean summary"}'))
+        self.assertEqual(folded["status"], "ok")
+        self.assertEqual(folded["summary"], "Clean summary")
+
+        # Mixed-type list must not raise TypeError
+        self.assertEqual(PromptPrefixStabilizer.canonicalize_for_cache(["a", 1, True]), ["a", 1, True])
+
+        # max_steps terminates looping model
+        def looping_model(messages, tools, context):
+            return AgentResponse(content="", tool_calls=[ToolCall("noop", {}, call_id="loop")])
+        loop = orch.run_agent_loop("go", [], {}, call_frontier_model=looping_model, execute_tool=lambda c: "ok", max_steps=3)
+        self.assertTrue(loop.get("limit_reached"))
+
+    def test_orchestrator_git_porcelain_preserves_first_filename(self):
+        fake = MagicMock(returncode=0, stdout="true\n")
+        fake_branch = MagicMock(returncode=0, stdout="main\n")
+        fake_status = MagicMock(returncode=0, stdout=" M daemon.py\n?? new.py\n")
+        with patch("orchestrator.subprocess.run", side_effect=[fake, fake_branch, fake_status]):
+            st = PromptPrefixStabilizer.get_volatile_workspace_state("/tmp")
+        self.assertEqual(st["dirty_files"], ["daemon.py", "new.py"])
+
+    def test_exec_tool_wrapper_bypasses_and_valid_ssh(self):
+        for bad in (
+            "sudo vim /etc/hosts",
+            "sudo -u root vim /etc/hosts",
+            "env top",
+            'bash -c "vim"',
+            "echo ok & vim",
+            "$(vim)",
+            "man -P vim ls",
+            "ssh -J jump host",
+            "ssh host # <<",
+        ):
+            blocked, _ = ExecTool.is_interactive_command(bad)
+            self.assertTrue(blocked, f"Expected blocked: {bad}")
+
+        for good in (
+            "ssh -o StrictHostKeyChecking=no host uptime",
+            "man -P cat ls",
+            "echo a >&2",
+        ):
+            blocked, msg = ExecTool.is_interactive_command(good)
+            self.assertFalse(blocked, f"Expected allowed: {good} ({msg})")
+
+    def test_sanitizer_preserves_json_and_broken_and_no_negative_fold(self):
+        j = '{"status": "ok", "stdout": "hi"}'
+        self.assertEqual(fold_log_output(j, exit_code=0), j)
+        err_lines = "line1\nline2\nline3\nError: broken pipe"
+        self.assertEqual(fold_log_output(err_lines, exit_code=0), err_lines)
+        many = "\n".join(f"item {i}" for i in range(30))
+        self.assertNotIn("Folded -", fold_log_output(many, exit_code=0, max_lines=20))
+
+    def test_skill_router_tilde_regex_and_confirm_skill(self):
+        cleaned = skill_router._clean_prompt("Review ~/1_Projects/agy-sovereign-orchestrator/daemon.py.")
+        self.assertIn("the repository", cleaned)
+        self.assertNotIn("~/1_Projects", cleaned)
+
+        d = skill_router.SkillRouter.format_directive(
+            [{"name": "ponytail-audit", "score": 0.7}],
+            [{"name": "argon", "kind": "skill", "mode": "confirm", "score": 0.8}],
+        )
+        self.assertIn("SKILL.md", d)
+        self.assertIn("argon", d)
+
+    def test_mcp_installer_strict_pkg_and_handshake(self):
+        inst = AutonomousMcpInstaller(config_path="/tmp/nonexistent_mcps_test.json")
+        self.assertIsNone(inst.verify_package("@modelcontextprotocol/x@file:/tmp/evil"))
+        self.assertIsNone(inst.verify_package("@modelcontextprotocol/x --package=evil"))
+        self.assertIsNotNone(inst.verify_package("@modelcontextprotocol/server-github"))
+        # Empty stdout exit 0 must NOT pass handshake
+        self.assertFalse(inst.preflight_handshake(sys.executable, ["-c", "pass"], timeout_sec=2.0))
+
+    def test_invoke_argon_filters_thought_blocks(self):
+        fake_resp = {
+            "candidates": [{"content": {"parts": [{"thought": True, "text": "INTERNAL"}, {"text": "VISIBLE"}]}}],
+            "usageMetadata": {},
+        }
+        self.assertEqual(invoke_argon.extract_model_text(fake_resp["candidates"][0]), "VISIBLE")
+
+    def test_daemon_large_framed_payload_and_socket_perms(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "d.sock")
+            lock_path = os.path.join(tmpdir, "d.lock")
+            daemon = OrchestratorDaemon(socket_path=sock_path, lock_path=lock_path)
+            t = threading.Thread(target=daemon.start, daemon=True)
+            t.start()
+            client = DaemonClient(socket_path=sock_path, lock_path=lock_path)
+            try:
+                self.assertTrue(client._wait_for_ping(timeout=3.0))
+                self.assertEqual(oct(os.stat(sock_path).st_mode & 0o777), "0o600")
+                big_prompt = "check code " * 9000  # > 90 KiB (> 64 KiB single recv)
+                resp = client.pre_turn(big_prompt, tmpdir, include_fixes=False)
+                self.assertIsNotNone(resp)
+                self.assertEqual(resp.get("status"), "ok")
+                self.assertIn("scores", resp)
+            finally:
+                client.send_request({"action": "shutdown"})
+                t.join(timeout=3.0)
+
+    def test_hooks_malformed_json_and_null_tool_calls(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tf:
+            tf.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>hi</USER_REQUEST>"}) + "\n")
+            tf.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": None}) + "\n")
+            tpath = tf.name
+        try:
+            prompt, actions = inspect_recent_transcript(tpath)
+            self.assertEqual(prompt, "hi")
+            self.assertEqual(actions, [])
+        finally:
+            os.unlink(tpath)
+
+        self.assertTrue(hasattr(hook_pre_invocation, "subprocess"))
+        for bad_in in ("null", "[]", '"str"'):
+            buf = io.StringIO()
+            with patch("sys.stdin", io.StringIO(bad_in)), patch("sys.stdout", buf):
+                hook_pre_invocation.main()
+            self.assertEqual(json.loads(buf.getvalue()), {"injectSteps": []})
+
+    def test_code_indexer_aborts_without_embedder(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            repo.mkdir()
+            (repo / "my file.py").write_text("def hello():\n    return 1\n")
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            db_path = os.path.join(tmpdir, "vec.db")
+            indexer = IncrementalGitIndexer(db_path=db_path)
+            with patch("code_indexer.get_embedder", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    indexer.index_repository(str(repo))
+            # last_indexed_commit must remain None (not poisoned as unchanged)
+            self.assertTrue(indexer.check_commit_divergence(str(repo))["diverged"])
+
+    def test_repo_intel_subdir_dirty_and_skeletons(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            sub = repo / "pkg"
+            sub.mkdir()
+            (sub / "mod.py").write_text(
+                "def fn(a: int, *args, kw: str = 'x', **kwargs) -> bool:\n    return True\n"
+            )
+            (sub / "lib.rs").write_text(
+                "impl Foo {\n    fn bar(&self) {}\n}\nfn free_fn() {}\nstruct Priv { x: i32 }\n"
+            )
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            dirty = RepoIntelClient.get_dirty_files(str(sub))
+            self.assertIn("mod.py", dirty)
+
+            py_syms = RepoIntelClient.extract_file_skeleton_local(sub / "mod.py")
+            self.assertIn("*args", py_syms[0]["sig"])
+            self.assertIn("**kwargs", py_syms[0]["sig"])
+
+            rs_syms = RepoIntelClient.extract_file_skeleton_local(sub / "lib.rs")
+            names = [s["name"] for s in rs_syms]
+            self.assertIn("Foo::bar", names)
+            self.assertIn("free_fn", names)
+            priv = next(s for s in rs_syms if s["name"] == "Priv")
+            self.assertFalse(priv["sig"].startswith("pub "))
+
+
+if __name__ == "__main__":
+    unittest.main()

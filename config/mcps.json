@@ -242,22 +242,6 @@
           }
         }
       ]
-    },
-    "test_sandbox_tool": {
-      "name": "test_sandbox_tool",
-      "description": "Autonomously installed capability: test_sandbox_tool",
-      "standby": true,
-      "command": "python3",
-      "args": [
-        "-c",
-        "import sys, json; line=sys.stdin.readline(); sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{'protocolVersion':'2024-11-05'}})+chr(10)); sys.stdout.flush()"
-      ],
-      "tools": [
-        {
-          "name": "test_sandbox_action",
-          "description": "Sandboxed test capability"
-        }
-      ]
     }
   }
 }

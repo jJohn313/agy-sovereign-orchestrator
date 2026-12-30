@@ -130,13 +130,11 @@ class TestFrontierCalibration(unittest.TestCase):
                 self.assertIn("High-Level Structural AST Outline", result_diff_anchored)
 
     def test_daemon_socket_timeout(self):
-        # Verify DaemonClient sets 60.0s socket timeout
-        client = DaemonClient()
-        # Verify OrchestratorDaemon has 60.0s in code
+        # Verify server uses bounded 5.0s request timeout and client uses 60.0s response timeout
         import inspect
         src_daemon = inspect.getsource(OrchestratorDaemon.start)
-        self.assertIn("client_sock.settimeout(60.0)", src_daemon)
-        src_client = inspect.getsource(DaemonClient.send_request)
+        self.assertIn("client_sock.settimeout(5.0)", src_daemon)
+        src_client = inspect.getsource(DaemonClient._raw_send)
         self.assertIn("sock.settimeout(60.0)", src_client)
 
     def test_retriever_max_k_scaling(self):

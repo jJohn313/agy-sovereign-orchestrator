@@ -7,16 +7,15 @@ Credentials loaded from ~/.config/gemini/api_key (mode 0600) or GEMINI_API_KEY e
 
 import sys
 import os
-import re
 import json
 import argparse
-import subprocess
 import urllib.request
 import urllib.error
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List
 
 API_KEY_PATH = os.path.expanduser("~/.config/gemini/api_key")
-ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-argon:generateContent"
+DEFAULT_MODEL = os.getenv("ARGON_MODEL", "gemini-4-argon")
+ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{DEFAULT_MODEL}:generateContent"
 
 
 def get_api_key() -> str:
@@ -44,86 +43,6 @@ def extract_model_text(candidate: Dict[str, Any]) -> str:
     return "".join(text_chunks)
 
 
-def apply_search_replace_block(content: str, search_block: str, replace_block: str) -> Tuple[bool, str, Optional[str]]:
-    """
-    Applies search/replace with a robust 3-tier fallback, ambiguity protection,
-    and line-ending preservation (CRLF/LF).
-
-    Returns:
-        (success: bool, updated_content: str, error_reason: Optional[str])
-    """
-    newline = "\r\n" if "\r\n" in content else "\n"
-    content_norm = content.replace("\r\n", "\n")
-    search_norm = search_block.replace("\r\n", "\n")
-    replace_norm = replace_block.replace("\r\n", "\n")
-
-    # Tier 1: Exact match with ambiguity detection
-    exact_count = content_norm.count(search_norm)
-    if exact_count > 1:
-        return False, content, f"Ambiguous match: SEARCH block appears {exact_count} times in target file."
-    if exact_count == 1:
-        res = content_norm.replace(search_norm, replace_norm, 1)
-        return True, res.replace("\n", newline), None
-
-    content_lines = content_norm.split("\n")
-    search_lines = search_norm.split("\n")
-    n_search = len(search_lines)
-
-    if n_search > len(content_lines):
-        return False, content, "SEARCH block is longer than target content."
-
-    # Tier 2: Trailing whitespace tolerance (per-line rstrip)
-    search_rstripped = [l.rstrip() for l in search_lines]
-    matching_indices = []
-    for i in range(len(content_lines) - n_search + 1):
-        window = [l.rstrip() for l in content_lines[i : i + n_search]]
-        if window == search_rstripped:
-            matching_indices.append(i)
-
-    if len(matching_indices) > 1:
-        return False, content, f"Ambiguous match: SEARCH block matches {len(matching_indices)} locations under whitespace tolerance."
-    if len(matching_indices) == 1:
-        idx = matching_indices[0]
-        new_lines = content_lines[:idx] + replace_norm.split("\n") + content_lines[idx + n_search:]
-        return True, "\n".join(new_lines).replace("\n", newline), None
-
-    # Tier 3: Indentation-relative shift
-    def get_indent(l: str) -> int:
-        return len(l) - len(l.lstrip())
-
-    non_empty_search = [l for l in search_lines if l.strip()]
-    if non_empty_search:
-        search_base_indent = min(get_indent(l) for l in non_empty_search)
-        search_relative = [l[search_base_indent:] if l.strip() else "" for l in search_lines]
-
-        indent_matches = []
-        for i in range(len(content_lines) - n_search + 1):
-            window = content_lines[i : i + n_search]
-            non_empty_window = [l for l in window if l.strip()]
-            if not non_empty_window:
-                continue
-            window_base_indent = min(get_indent(l) for l in non_empty_window)
-            window_relative = [l[window_base_indent:] if l.strip() else "" for l in window]
-
-            if window_relative == search_relative:
-                indent_matches.append((i, window_base_indent - search_base_indent))
-
-        if len(indent_matches) > 1:
-            return False, content, f"Ambiguous match: SEARCH block matches {len(indent_matches)} locations with relative indentation."
-        if len(indent_matches) == 1:
-            idx, delta = indent_matches[0]
-            adjusted_replace = []
-            for rl in replace_norm.split("\n"):
-                if rl.strip():
-                    adjusted_replace.append((" " * max(0, get_indent(rl) + delta)) + rl.lstrip())
-                else:
-                    adjusted_replace.append("")
-            new_lines = content_lines[:idx] + adjusted_replace + content_lines[idx + n_search:]
-            return True, "\n".join(new_lines).replace("\n", newline), None
-
-    return False, content, "No matching block found in target content."
-
-
 def call_argon_conversation(
     contents: List[Dict[str, Any]],
     system_instruction: Optional[str] = None,
@@ -132,7 +51,7 @@ def call_argon_conversation(
 ) -> Dict[str, Any]:
     """Execute multi-turn generateContent against Gemini 4 Argon endpoint."""
     api_key = get_api_key()
-    url = f"{ENDPOINT}?key={api_key}"
+    url = ENDPOINT
 
     payload: Dict[str, Any] = {
         "contents": contents,
@@ -151,7 +70,10 @@ def call_argon_conversation(
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST"
     )
 
@@ -185,140 +107,6 @@ def call_argon(
         max_output_tokens=max_output_tokens,
         temperature=temperature,
     )
-
-
-def resolve_context_slice(ref: str) -> str:
-    """Resolve a target file or symbol reference to an exact code slice."""
-    ref = ref.strip().strip("'\"")
-    path_part = ref
-    line_start, line_end = None, None
-    symbol = None
-
-    if "#L" in ref:
-        path_part, lines_spec = ref.split("#L", 1)
-        if "-" in lines_spec:
-            parts = lines_spec.split("-", 1)
-            try:
-                line_start = int(parts[0])
-                line_end = int(parts[1].lstrip("L"))
-            except ValueError:
-                pass
-        else:
-            try:
-                line_start = int(lines_spec)
-                line_end = line_start + 30
-            except ValueError:
-                pass
-    elif "::" in ref:
-        path_part, symbol = ref.split("::", 1)
-
-    target_path = os.path.expanduser(path_part)
-    if not os.path.exists(target_path):
-        try:
-            proc = subprocess.run(["sem-find", path_part], text=True, capture_output=True, timeout=3)
-            matches = re.findall(r"\[\d+\]\s+([^\s\(\)]+)", proc.stdout)
-            if matches and os.path.exists(matches[0]):
-                target_path = matches[0]
-        except Exception:
-            pass
-
-    if not os.path.exists(target_path):
-        return f"[ERROR: File not found: {path_part}]"
-
-    try:
-        with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
-            all_lines = f.readlines()
-
-        if line_start is not None and line_end is not None:
-            s_idx = max(0, line_start - 1)
-            e_idx = min(len(all_lines), line_end)
-            return "".join(all_lines[s_idx:e_idx])
-
-        if symbol:
-            pattern = re.compile(rf"\b(def|class|function|interface|type)\s+{re.escape(symbol)}\b")
-            for idx, line in enumerate(all_lines):
-                if pattern.search(line):
-                    s_idx = max(0, idx - 2)
-                    e_idx = min(len(all_lines), idx + 45)
-                    return "".join(all_lines[s_idx:e_idx])
-
-        if len(all_lines) > 120:
-            return "".join(all_lines[:100]) + f"\n... [Truncated: {len(all_lines) - 100} lines omitted]\n"
-        return "".join(all_lines)
-    except Exception as e:
-        return f"[ERROR reading {target_path}: {e}]"
-
-
-def run_interactive_escalation(
-    initial_prompt: str,
-    initial_context: str,
-    system_instruction: Optional[str] = None,
-    max_turns: int = 4,
-    temperature: float = 0.7,
-) -> Tuple[str, Dict[str, Any]]:
-    """
-    Executes a multi-turn conversation loop with Argon.
-    Batches multi-symbol context requests via re.findall, preserves candidate['content'],
-    and accumulates full token usage.
-    """
-    first_user_text = f"### CONTEXT:\n{initial_context}\n\n### TASK:\n{initial_prompt}" if initial_context else initial_prompt
-    messages: List[Dict[str, Any]] = [
-        {"role": "user", "parts": [{"text": first_user_text}]}
-    ]
-
-    total_prompt_tokens = 0
-    total_candidate_tokens = 0
-    last_resp: Dict[str, Any] = {}
-
-    for turn in range(max_turns):
-        resp = call_argon_conversation(
-            contents=messages,
-            system_instruction=system_instruction,
-            temperature=temperature,
-        )
-        last_resp = resp
-        usage = resp.get("usageMetadata", {})
-        total_prompt_tokens += usage.get("promptTokenCount", 0)
-        total_candidate_tokens += usage.get("candidatesTokenCount", 0)
-
-        candidates = resp.get("candidates", [])
-        if not candidates:
-            break
-
-        candidate = candidates[0]
-        # Append full candidate content directly to preserve native multi-part structure
-        messages.append(candidate.get("content", {}))
-        candidate_text = extract_model_text(candidate)
-
-        # Batch resolve all requested context references in one turn
-        needed_refs = re.findall(r"\[NEED_CONTEXT:\s*([^\s\]]+)\]", candidate_text)
-        if not needed_refs:
-            return candidate_text, {
-                "prompt_tokens": total_prompt_tokens,
-                "candidate_tokens": total_candidate_tokens,
-                "total_tokens": total_prompt_tokens + total_candidate_tokens,
-                "turns": turn + 1,
-            }
-
-        sys.stderr.write(f"[*] Turn {turn + 1}: Argon requested {len(needed_refs)} context slices: {', '.join(needed_refs)}\n")
-
-        bundled_slices = []
-        for ref in needed_refs:
-            slice_data = resolve_context_slice(ref)
-            bundled_slices.append(f"#### SLICE: {ref}\n```\n{slice_data}\n```")
-
-        messages.append({
-            "role": "user",
-            "parts": [{"text": "### REQUESTED CONTEXT SLICES:\n" + "\n\n".join(bundled_slices)}]
-        })
-
-    final_text = extract_model_text(last_resp.get("candidates", [{}])[0])
-    return final_text, {
-        "prompt_tokens": total_prompt_tokens,
-        "candidate_tokens": total_candidate_tokens,
-        "total_tokens": total_prompt_tokens + total_candidate_tokens,
-        "turns": max_turns,
-    }
 
 
 def main():
@@ -401,14 +189,12 @@ def main():
             print(json.dumps(resp, indent=2))
             return
 
-        candidates = resp.get("candidates", [])
+        candidates = resp.get("candidates") or []
         if not candidates:
             sys.stderr.write("No candidate returned from Argon.\n")
             sys.exit(1)
 
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text_outputs = [p.get("text", "") for p in parts if "text" in p]
-        print("".join(text_outputs))
+        print(extract_model_text(candidates[0]))
 
     except Exception as e:
         sys.stderr.write(f"Error invoking Argon: {e}\n")

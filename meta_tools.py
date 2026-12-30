@@ -8,7 +8,7 @@ import os
 import json
 import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Set, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 
 from mcp_installer import AutonomousMcpInstaller
 from schema_minifier import minify_tool_schema
@@ -17,7 +17,6 @@ logger = logging.getLogger("agy.meta_tools")
 
 CONFIG_AGY_PATH = os.path.expanduser("~/.config/agy/mcps.json")
 GEMINI_MCP_DIR = os.path.expanduser("~/.gemini/antigravity-cli/mcp")
-GEMINI_CONFIG_MCP = os.path.expanduser("~/.gemini/config/mcp_config.json")
 
 # Standard capabilities always recognized
 DEFAULT_CAPABILITIES = [
@@ -140,6 +139,7 @@ class LocalToolRegistry:
 
         # Repositories & workspaces
         candidate_repos = [
+            home / "1_Projects",
             home / "Repositories",
             Path("/mnt/nvme_samsung/Antigravity/03_Repositories"),
             home / "Projects",
@@ -169,13 +169,13 @@ class LocalToolRegistry:
         ]
         self.system_anchors["config_hubs"] = [p for p in config_hubs if os.path.exists(p)]
 
-        # Custom scripts in ~/tools, ~/bin, ~/.local/bin
-        script_dirs = [home / "tools", home / "bin", home / ".local" / "bin"]
+        # Custom scripts in ~/scripts, ~/tools, ~/bin, ~/.local/bin (sorted for KV-cache stability)
+        script_dirs = [home / "scripts", home / "tools", home / "bin", home / ".local" / "bin"]
         custom_scripts: List[Dict[str, str]] = []
         for s_dir in script_dirs:
             if s_dir.exists() and s_dir.is_dir():
                 try:
-                    for item in s_dir.iterdir():
+                    for item in sorted(s_dir.iterdir(), key=lambda p: p.name):
                         if item.is_file() and os.access(item, os.X_OK):
                             custom_scripts.append({
                                 "name": item.name,
@@ -183,7 +183,7 @@ class LocalToolRegistry:
                             })
                 except Exception:
                     pass
-
+        custom_scripts.sort(key=lambda s: (s["name"], s["path"]))
         self.system_anchors["custom_home_scripts"] = custom_scripts
 
         # Update custom_home_tools tool description if available
@@ -194,14 +194,16 @@ class LocalToolRegistry:
                 if tool.get("name") == "execute_home_tool":
                     tool["description"] = summary_desc
 
-    def update_registry_delta(self, mutated_paths: List[str]):
+    def update_registry_delta(self, mutated_paths: List[str], cwd: Optional[str] = None):
         """Update local registry delta on mutated paths."""
         if not mutated_paths:
             return
 
+        base_cwd = Path(cwd) if cwd else Path.cwd()
         updated = False
         for path_str in mutated_paths:
-            p = Path(path_str).resolve()
+            raw_p = Path(path_str)
+            p = raw_p.resolve() if raw_p.is_absolute() else (base_cwd / raw_p).resolve()
             p_str = str(p)
             is_directory = p.is_dir() or (not p.exists() and not p.suffix)
             if is_directory:
@@ -246,10 +248,14 @@ class LocalToolRegistry:
         2. If capability not in registry, invoke AutonomousMcpInstaller.
         3. If unknown/unresolvable, return (None, {"error": "Capability unresolvable"}) without crashing.
         """
-        # 1. Known installed capability
+        # 1. Known installed capability (normalize - and _ to avoid duplicate installs)
+        cap_norm = capability_name.lower().replace("-", "_") if capability_name else ""
         if capability_name in self.capabilities:
             schemas = self.get_schema(capability_name)
             return (schemas, {"status": "mounted", "capability": capability_name})
+        if cap_norm in self.capabilities:
+            schemas = self.get_schema(cap_norm)
+            return (schemas, {"status": "mounted", "capability": cap_norm})
 
         # 2. Autonomous installation attempt
         logger.info("Capability '%s' not found locally. Initiating autonomous install...", capability_name)

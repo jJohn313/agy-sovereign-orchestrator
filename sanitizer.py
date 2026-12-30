@@ -4,9 +4,10 @@ Strips ANSI codes, detects critical error anchors, and preserves failure context
 """
 
 import re
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
-ANSI_REGEX = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+ANSI_REGEX = re.compile(r"\x1b(?:\[[0-9;?]*[a-zA-Z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+SUCCESS_TERM_REGEX = re.compile(r"\b(ok|success|passed|complete|finished)\b", re.IGNORECASE)
 
 ERROR_ANCHORS = [
     "Traceback (most recent call last):",
@@ -58,11 +59,15 @@ def fold_log_output(
     lines = clean_text.splitlines()
     total_lines = len(lines)
 
-    # Clean success pass
-    if exit_code == 0 and total_lines <= 5:
-        lower_full = clean_text.lower()
-        if any(term in lower_full for term in ["ok", "success", "passed", "complete", "finished"]):
-            return f"✓ {lines[-1].strip() or 'Command succeeded (exit code 0)'}"
+    # Clean success pass (never collapse JSON payloads, error-anchored lines, or >2 lines)
+    if (
+        exit_code == 0
+        and total_lines <= 2
+        and not clean_text.startswith(("{", "["))
+        and find_first_anchor(lines) is None
+        and SUCCESS_TERM_REGEX.search(clean_text)
+    ):
+        return f"✓ {lines[-1].strip() or 'Command succeeded (exit code 0)'}"
 
     if total_lines <= max_lines:
         return "\n".join(lines)
@@ -91,8 +96,12 @@ def fold_log_output(
 
         return "\n".join(result)
     else:
-        # No anchor found: keep first 10 and last 30 lines
-        head = lines[:10]
-        tail = lines[-30:]
-        folded_count = total_lines - 40
+        # No anchor found: keep head and tail within max_lines without negative fold counts
+        head_n = min(10, max_lines // 3)
+        tail_n = min(30, max(1, max_lines - head_n - 1))
+        if total_lines <= head_n + tail_n:
+            return "\n".join(lines)
+        head = lines[:head_n]
+        tail = lines[-tail_n:]
+        folded_count = total_lines - head_n - tail_n
         return "\n".join(head + [f"... [Folded {folded_count} lines] ..."] + tail)

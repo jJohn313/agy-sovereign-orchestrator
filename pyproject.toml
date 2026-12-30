@@ -8,17 +8,42 @@ version = "2.0.0"
 description = "Production Sovereign System-1 Orchestrator with Meta-Tool Escalation for Antigravity (AGY)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 authors = [
     { name = "John", email = "jJohn313@users.noreply.github.com" }
 ]
 dependencies = [
-    "requests>=2.31.0",
-    "httpx>=0.27.0",
+    "numpy>=1.26.0",
     "sqlite-vec>=0.1.6",
     "fastembed>=0.3.4",
     "mem0ai>=0.1.0",
+    "qdrant-client>=1.9.0",
     "transformers>=4.40.0",
+]
+
+[tool.setuptools]
+py-modules = [
+    "__init__",
+    "agy_manager",
+    "code_indexer",
+    "daemon",
+    "ephemeral_scout",
+    "exec_tool",
+    "fix_ledger",
+    "hook_post_invocation",
+    "hook_pre_invocation",
+    "invoke_argon",
+    "jev_client",
+    "local_decision_engine",
+    "mcp_installer",
+    "meta_tools",
+    "orchestrator",
+    "post_turn_hook",
+    "repo_intel_client",
+    "retrieval",
+    "sanitizer",
+    "schema_minifier",
+    "skill_router",
 ]
 
 [project.optional-dependencies]

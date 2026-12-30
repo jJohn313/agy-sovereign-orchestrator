@@ -18,17 +18,44 @@ import logging
 import threading
 import subprocess
 import fcntl
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Set
 
 from local_decision_engine import LocalDecisionEngine
 
 logger = logging.getLogger("agy.daemon")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [DAEMON] %(message)s")
 
+ORCH_DIR = os.path.dirname(os.path.abspath(__file__))
 SOCKET_PATH = os.path.expanduser("~/.config/agy/orchestrator.sock")
 LOCK_PATH = os.path.expanduser("~/.config/agy/orchestrator.lock")
-VENV_PYTHON = "/home/john/.config/agy/orchestrator/.venv/bin/python3"
+VENV_PYTHON = os.path.join(ORCH_DIR, ".venv", "bin", "python3")
 IDLE_TIMEOUT_SECONDS = int(os.getenv("AGY_IDLE_TIMEOUT", "20"))  # Auto-exit after 20s idle to free RAM
+MAX_IPC_BYTES = 4 * 1024 * 1024
+
+
+def _recv_json_line(sock: socket.socket, max_bytes: int = MAX_IPC_BYTES) -> Optional[Dict[str, Any]]:
+    """Read a newline-delimited (or EOF-terminated) JSON object from a stream socket."""
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = sock.recv(min(65536, max_bytes - total + 1))
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            chunks.append(chunk[:nl])
+            total += nl
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"IPC message exceeded {max_bytes} bytes")
+    if not chunks:
+        return None
+    raw = b"".join(chunks).strip()
+    if not raw:
+        return None
+    return json.loads(raw.decode("utf-8"))
 
 
 class OrchestratorDaemon:
@@ -43,12 +70,19 @@ class OrchestratorDaemon:
         self.server_socket: Optional[socket.socket] = None
         self.last_activity_time = time.time()
         self.lock = threading.Lock()
+        self._reindex_lock = threading.Lock()
+        self._active_reindexes: Set[str] = set()
 
     def check_idle(self, force_seconds: Optional[int] = None) -> bool:
         """
         Check if idle time exceeded limit.
-        If idle > IDLE_TIMEOUT_SECONDS, offload VRAM and terminate daemon to release host RAM.
+        If idle >= IDLE_TIMEOUT_SECONDS, offload VRAM and terminate daemon to release host RAM.
+        Skips idle termination while background reindex threads are active (unless force_seconds is set).
         """
+        if force_seconds is None:
+            with self._reindex_lock:
+                if self._active_reindexes:
+                    return False
         elapsed = force_seconds if force_seconds is not None else (time.time() - self.last_activity_time)
         if elapsed >= IDLE_TIMEOUT_SECONDS:
             if self.engine.model_loaded:
@@ -80,23 +114,16 @@ class OrchestratorDaemon:
             score = self.engine.noul(state, prop)
             return {"result": score}
 
-        elif action == "choice":
+        elif action == "noul_batch":
             state = req.get("state", "")
-            options = req.get("options", [])
-            instr = req.get("instructions", "")
-            choices = self.engine.choice(state, options, instructions=instr)
-            return {"result": choices}
-
-        elif action == "score":
-            state = req.get("state", "")
-            levels = req.get("levels", {})
-            val = self.engine.score(state, levels)
-            return {"result": val}
+            propositions = req.get("propositions", [])
+            with self.engine.active_session():
+                scores = self.engine.noul_batch(state, propositions)
+            return {"results": [round(float(s), 4) for s in scores]}
 
         elif action == "gate_pre_turn":
             prompt = req.get("user_prompt", "")
             cwd = req.get("cwd", "")
-            tools = req.get("available_tools", [])
             state = f'The user asked: "{prompt}"' if prompt else f"WORKING_DIR: {cwd}"
 
             with self.engine.active_session():
@@ -117,6 +144,62 @@ class OrchestratorDaemon:
                     "needs_codebase_search": round(scores[3], 4),
                     "needs_user_memory": round(scores[4], 4),
                 }
+            }
+
+        elif action == "pre_turn":
+            prompt = req.get("user_prompt", "")
+            cwd = req.get("cwd", "")
+            include_fixes = req.get("include_fixes", True)
+            fix_threshold = req.get("fix_threshold", 0.80)
+            state = f'The user asked: "{prompt}"' if prompt else f"WORKING_DIR: {cwd}"
+
+            gate_props = [
+                "The task requires using git or version control.",
+                "The task requires reading, writing, or viewing files or directories.",
+                "The task requires running terminal shell commands or tests.",
+                "The task requires searching the codebase or symbol definitions.",
+                "The user is stating a personal preference such as a preferred theme or habit.",
+            ]
+            skill_directive = ""
+            skill_meta: Dict[str, Any] = {"auto": [], "confirm": []}
+            with self.engine.active_session():
+                gate_scores = self.engine.noul_batch(state, gate_props)
+                try:
+                    if not hasattr(self, "_skill_router") or self._skill_router is None:
+                        from skill_router import SkillRouter
+                        self._skill_router = SkillRouter()
+
+                    def _nli_in_session(s: str, hyps: List[str]) -> List[float]:
+                        return self.engine.noul_batch(s, hyps)
+
+                    sr = self._skill_router.match(prompt, nli_scorer=_nli_in_session)
+                    skill_directive = sr.get("directive", "")
+                    skill_meta = {"auto": sr.get("auto", []), "confirm": sr.get("confirm", [])}
+                except Exception as e:
+                    logger.error("Daemon pre_turn skill routing failed: %s", e)
+
+            fix_directive = ""
+            if include_fixes and prompt:
+                try:
+                    from fix_ledger import FixLedger
+                    fl = FixLedger()
+                    matches = fl.search_fixes(prompt, limit=2, score_threshold=fix_threshold)
+                    fix_directive = fl.format_directive(matches) if matches else ""
+                except Exception as e:
+                    logger.error("Daemon pre_turn query_fixes failed: %s", e)
+
+            return {
+                "status": "ok",
+                "scores": {
+                    "needs_git": round(gate_scores[0], 4),
+                    "needs_filesystem": round(gate_scores[1], 4),
+                    "needs_terminal": round(gate_scores[2], 4),
+                    "needs_codebase_search": round(gate_scores[3], 4),
+                    "needs_user_memory": round(gate_scores[4], 4),
+                },
+                "skill_directive": skill_directive,
+                "skills": skill_meta,
+                "fix_directive": fix_directive,
             }
 
         elif action == "filter_post_turn":
@@ -144,6 +227,23 @@ class OrchestratorDaemon:
             except Exception as e:
                 logger.error("Daemon query_fixes failed: %s", e)
                 return {"status": "error", "message": str(e), "matches": [], "directive": ""}
+
+        elif action == "route_skills":
+            query = req.get("query", "")
+            try:
+                if not hasattr(self, "_skill_router") or self._skill_router is None:
+                    from skill_router import SkillRouter
+                    self._skill_router = SkillRouter()
+
+                def _nli_scorer(state: str, hyps: List[str]) -> List[float]:
+                    with self.engine.active_session():
+                        return self.engine.noul_batch(state, hyps)
+
+                res = self._skill_router.match(query, nli_scorer=_nli_scorer)
+                return {"status": "ok", **res}
+            except Exception as e:
+                logger.error("Daemon route_skills failed: %s", e)
+                return {"status": "error", "message": str(e), "auto": [], "confirm": [], "directive": ""}
 
         elif action == "record_fix":
             domain = req.get("domain", "")
@@ -183,21 +283,27 @@ class OrchestratorDaemon:
         elif action == "async_reindex":
             repo_path = req.get("repo_path", "")
             if repo_path and os.path.exists(repo_path):
+                norm_path = os.path.abspath(repo_path)
+                with self._reindex_lock:
+                    if norm_path in self._active_reindexes:
+                        return {"status": "already_running", "repo_path": norm_path}
+                    self._active_reindexes.add(norm_path)
+
                 def _bg_index():
                     try:
                         from code_indexer import IncrementalGitIndexer
                         indexer = IncrementalGitIndexer()
-                        res = indexer.index_repository(repo_path)
-                        logger.info("Async reindex completed for %s: %s", repo_path, res)
+                        res = indexer.index_repository(norm_path)
+                        logger.info("Async reindex completed for %s: %s", norm_path, res)
                     except Exception as e:
-                        logger.error("Async reindex failed for %s: %s", repo_path, e)
+                        logger.error("Async reindex failed for %s: %s", norm_path, e)
+                    finally:
+                        with self._reindex_lock:
+                            self._active_reindexes.discard(norm_path)
 
                 threading.Thread(target=_bg_index, daemon=True).start()
-                return {"status": "enqueued", "repo_path": repo_path}
+                return {"status": "enqueued", "repo_path": norm_path}
             return {"status": "error", "message": f"Invalid repo_path: {repo_path}"}
-
-        elif action == "reload_tools":
-            return {"status": "reloaded"}
 
         elif action == "shutdown":
             self.running = False
@@ -229,7 +335,12 @@ class OrchestratorDaemon:
                 pass
 
         self.server_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server_socket.bind(self.socket_path)
+        old_umask = os.umask(0o077)
+        try:
+            self.server_socket.bind(self.socket_path)
+            os.chmod(self.socket_path, 0o600)
+        finally:
+            os.umask(old_umask)
         self.server_socket.listen(64)
         self.running = True
 
@@ -247,18 +358,20 @@ class OrchestratorDaemon:
 
                 client_sock, _ = self.server_socket.accept()
                 with client_sock:
-                    client_sock.settimeout(60.0)
-                    data = client_sock.recv(65536)
-                    if not data:
-                        continue
+                    client_sock.settimeout(5.0)
                     try:
-                        req = json.loads(data.decode("utf-8"))
+                        req = _recv_json_line(client_sock)
+                        if req is None:
+                            continue
                         with self.lock:
                             resp = self.handle_request(req)
-                        client_sock.sendall(json.dumps(resp).encode("utf-8"))
+                        client_sock.sendall(json.dumps(resp).encode("utf-8") + b"\n")
                     except Exception as err:
                         err_resp = {"error": str(err)}
-                        client_sock.sendall(json.dumps(err_resp).encode("utf-8"))
+                        try:
+                            client_sock.sendall(json.dumps(err_resp).encode("utf-8") + b"\n")
+                        except OSError:
+                            pass
             except Exception as loop_err:
                 if self.running:
                     logger.error("Error in daemon loop: %s", loop_err)
@@ -266,7 +379,7 @@ class OrchestratorDaemon:
         self.cleanup()
 
     def cleanup(self):
-        """Cleanup socket and unload VRAM."""
+        """Cleanup socket and unload VRAM. Never unlink lock file (prevents flock inode race)."""
         if self.server_socket:
             try:
                 self.server_socket.close()
@@ -283,11 +396,6 @@ class OrchestratorDaemon:
                 self.lock_file.close()
             except Exception:
                 pass
-            if os.path.exists(self.lock_path):
-                try:
-                    os.unlink(self.lock_path)
-                except Exception:
-                    pass
         self.engine.unload_vram()
         logger.info("Daemon cleanly stopped.")
 
@@ -308,9 +416,10 @@ class DaemonClient:
         sock.settimeout(timeout)
         try:
             sock.connect(self.socket_path)
-            sock.sendall(json.dumps({"action": "ping"}).encode("utf-8"))
-            resp = json.loads(sock.recv(4096).decode("utf-8"))
-            return resp.get("status") == "pong"
+            sock.sendall(json.dumps({"action": "ping"}).encode("utf-8") + b"\n")
+            sock.shutdown(socket.SHUT_WR)
+            resp = _recv_json_line(sock, max_bytes=65536)
+            return bool(resp and resp.get("status") == "pong")
         except Exception:
             return False
         finally:
@@ -318,6 +427,15 @@ class DaemonClient:
                 sock.close()
             except Exception:
                 pass
+
+    def _wait_for_ping(self, timeout: float = 6.0, interval: float = 0.2) -> bool:
+        """Poll daemon ping until ready or timeout expires."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._try_ping(timeout=1.0):
+                return True
+            time.sleep(interval)
+        return False
 
     def _is_locked(self) -> bool:
         """Check if another process holds the exclusive lock."""
@@ -339,57 +457,41 @@ class DaemonClient:
         if self._try_ping(timeout=1.0):
             return
 
-        # If daemon holds the lock, it might be starting up or busy
+        # If daemon holds the lock, it is starting up or serving an inference request
         if self._is_locked():
-            deadline = time.time() + 1.2
-            while time.time() < deadline:
-                time.sleep(0.15)
-                if self._try_ping(timeout=0.5):
-                    return
-            # If still not pingable despite holding lock, socket file may be corrupt or desynced
-            logger.warning("Daemon holds lock but fails ping; clearing socket and restarting service...")
+            if self._wait_for_ping(timeout=6.0, interval=0.15):
+                return
+            logger.warning("Daemon holds lock but failed ping after 6.0s; leaving lock intact.")
+            return
 
         # Not responding and lock is free: try systemd service if available
         try:
             res = subprocess.run(
                 ["systemctl", "--user", "is-active", "--quiet", "agy-orchestrator.service"],
                 capture_output=True,
-                timeout=2.0
+                timeout=2.0,
             )
-            if res.returncode == 0:
-                # Service is marked active but socket failed to respond: restart to clear stale socket
-                subprocess.run(
-                    ["systemctl", "--user", "restart", "agy-orchestrator.service"],
-                    capture_output=True,
-                    timeout=3.0
-                )
-                deadline = time.time() + 6.0
-                while time.time() < deadline:
-                    time.sleep(0.2)
-                    if self._try_ping(timeout=1.0):
-                        return
-            else:
-                subprocess.run(
-                    ["systemctl", "--user", "start", "agy-orchestrator.service"],
-                    capture_output=True,
-                    timeout=3.0
-                )
-                deadline = time.time() + 6.0
-                while time.time() < deadline:
-                    time.sleep(0.2)
-                    if self._try_ping(timeout=1.0):
-                        return
+            action = "restart" if res.returncode == 0 else "start"
+            subprocess.run(
+                ["systemctl", "--user", action, "agy-orchestrator.service"],
+                capture_output=True,
+                timeout=3.0,
+            )
+            if self._wait_for_ping(timeout=6.0):
+                return
         except Exception:
             pass
 
-        # Standalone fallback: clean up dead socket and spawn detached daemon
+        # Standalone fallback: clean up dead socket (only when lock is free) and spawn detached daemon
+        if self._is_locked():
+            return
         if os.path.exists(self.socket_path):
             try:
                 os.unlink(self.socket_path)
             except OSError:
                 pass
 
-        daemon_script = os.path.join(os.path.dirname(__file__), "daemon.py")
+        daemon_script = os.path.join(ORCH_DIR, "daemon.py")
         venv_python = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
 
         logger.info("Spawning single orchestrator daemon...")
@@ -400,36 +502,58 @@ class DaemonClient:
             start_new_session=True,
         )
 
-        deadline = time.time() + 6.0
-        while time.time() < deadline:
-            time.sleep(0.1)
-            if self._try_ping(timeout=1.0):
-                logger.info("Daemon ready and responding to ping.")
-                return
+        if self._wait_for_ping(timeout=6.0, interval=0.1):
+            logger.info("Daemon ready and responding to ping.")
+            return
 
         logger.warning("Daemon did not respond within 6.0s; will fallback to in-process engine.")
 
-    def send_request(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Send request to daemon with automatic retry and recovery."""
-        self.ensure_daemon()
-
+    def _raw_send(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(60.0)
         try:
             sock.connect(self.socket_path)
-            sock.sendall(json.dumps(payload).encode("utf-8"))
-            raw = sock.recv(65536)
-            if raw:
-                return json.loads(raw.decode("utf-8"))
-        except Exception as err:
-            logger.warning("IPC to daemon failed (%s); using in-process execution", err)
-            return None
+            sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+            sock.shutdown(socket.SHUT_WR)
+            return _recv_json_line(sock)
         finally:
             try:
                 sock.close()
             except Exception:
                 pass
-        return None
+
+    def send_request(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Send request to daemon (direct connect first; auto-recover and retry once on failure)."""
+        try:
+            return self._raw_send(payload)
+        except OSError:
+            pass
+        except Exception as err:
+            logger.warning("IPC to daemon failed (%s); using in-process execution", err)
+            return None
+
+        self.ensure_daemon()
+        try:
+            return self._raw_send(payload)
+        except Exception as err:
+            logger.warning("IPC to daemon failed (%s); using in-process execution", err)
+            return None
+
+    def pre_turn(
+        self,
+        user_prompt: str,
+        cwd: str,
+        include_fixes: bool = True,
+        fix_threshold: float = 0.80,
+    ) -> Optional[Dict[str, Any]]:
+        """Execute gating + skill routing (+ optional fix lookup) in one daemon VRAM session."""
+        return self.send_request({
+            "action": "pre_turn",
+            "user_prompt": user_prompt,
+            "cwd": cwd,
+            "include_fixes": include_fixes,
+            "fix_threshold": fix_threshold,
+        })
 
     def query_fixes(self, query: str, domain: Optional[str] = None, threshold: float = 0.80) -> str:
         """Query fix ledger via daemon or local fallback."""
@@ -454,6 +578,19 @@ class DaemonClient:
         except Exception as e:
             logger.warning("query_fixes fallback failed: %s", e)
             return ""
+
+    def route_skills(self, query: str) -> str:
+        """Route prompt to matching auto skills / semi-auto playbooks via daemon."""
+        try:
+            resp = self.send_request({
+                "action": "route_skills",
+                "query": query,
+            })
+            if resp and resp.get("status") == "ok":
+                return resp.get("directive", "")
+        except Exception as e:
+            logger.warning("route_skills failed: %s", e)
+        return ""
 
     def record_fix(
         self,
@@ -520,7 +657,7 @@ class DaemonClient:
             return False
 
 
-if __name__ == "__main__":
+def main():
     daemon = OrchestratorDaemon()
 
     def sig_handler(sig, frame):
@@ -530,3 +667,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, sig_handler)
 
     daemon.start()
+
+
+if __name__ == "__main__":
+    main()

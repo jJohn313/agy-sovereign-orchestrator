@@ -140,10 +140,6 @@ class TestSchemaMinifier(unittest.TestCase):
         min_len = len(minified_str)
         reduction_percentage = ((orig_len - min_len) / orig_len) * 100
 
-        print(f"\nOriginal size: {orig_len} chars")
-        print(f"Minified size: {min_len} chars")
-        print(f"Reduction: {reduction_percentage:.2f}%")
-
         # Give some leeway for the ~30% requirement depending on the exact string representation
         self.assertGreaterEqual(reduction_percentage, 29.0, "Size reduction should be >= 29%")
 

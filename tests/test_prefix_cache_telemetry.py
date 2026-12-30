@@ -13,23 +13,37 @@ class TestPrefixCacheTelemetry(unittest.TestCase):
         self.test_dir = tempfile.mkdtemp()
         self.db_fd, self.db_path = tempfile.mkstemp()
 
-        # Patch WORKSPACES_DB_PATH in post_turn_hook
+        # Patch DB/TS/daemon/retriever so test never touches live host state
+        self.ts_path = os.path.join(self.test_dir, ".last_turn_ts")
         self.patcher1 = patch('post_turn_hook.WORKSPACES_DB_PATH', self.db_path)
-        self.patcher1.start()
-
-        # Avoid direct Mem0 instantiation errors
         self.patcher2 = patch('post_turn_hook.PostTurnHook._get_memory', return_value=None)
+        self.patcher3 = patch('post_turn_hook.LAST_TURN_TS_FILE', self.ts_path)
+        self.patcher4 = patch('post_turn_hook.shutil.which', return_value=None)
+        self.patcher1.start()
         self.patcher2.start()
+        self.patcher3.start()
+        self.patcher4.start()
+
+        mock_daemon = MagicMock()
+        mock_daemon.send_request.return_value = {
+            "scores": {"needs_git": 0.0, "needs_filesystem": 0.0, "needs_terminal": 0.0, "needs_codebase_search": 0.0, "needs_user_memory": 0.0}
+        }
+        mock_jev = MagicMock()
+        mock_jev.filter_post_turn.return_value = {"is_durable_knowledge": 0.0}
+        mock_retriever = MagicMock()
+        mock_retriever.retrieve.return_value = {"codebase_matches": [], "mem0_matches": [], "formatted_context": ""}
 
         # Initialize Orchestrator
-        self.orchestrator = AgyOrchestrator()
+        self.orchestrator = AgyOrchestrator(jev_client=mock_jev, daemon_client=mock_daemon, retriever=mock_retriever)
 
         # Setup session ID
         self.session_id = "test_session_123"
 
     def tearDown(self):
-        self.patcher1.stop()
+        self.patcher4.stop()
+        self.patcher3.stop()
         self.patcher2.stop()
+        self.patcher1.stop()
         os.close(self.db_fd)
         if os.path.exists(self.db_path):
             os.unlink(self.db_path)

@@ -8,20 +8,45 @@ Manages:
 """
 
 import os
-import sys
 import ast
 import re
 import sqlite3
 import hashlib
 import logging
+import threading
 import subprocess
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
+from retrieval import WORKSPACES_DB_PATH, get_embedder
+
 logger = logging.getLogger("agy.code_indexer")
 
-WORKSPACES_DB_PATH = os.path.expanduser("~/.cache/workspaces_vec.db")
-EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+MAX_INDEX_FILE_BYTES = 1 * 1024 * 1024
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_repo_lock(repo_root: str) -> threading.Lock:
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(repo_root)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[repo_root] = lock
+        return lock
+
+
+try:
+    import tree_sitter_python as _ts_py
+    from tree_sitter import Language as _TSLanguage, Parser as _TSParser
+except Exception:
+    _ts_py = None
+    _TSLanguage = _TSParser = None
+
+try:
+    import tree_sitter_javascript as _ts_js
+except Exception:
+    _ts_js = None
 
 # Supported code file extensions
 SUPPORTED_EXTENSIONS = {
@@ -45,33 +70,16 @@ SUPPORTED_EXTENSIONS = {
     ".md": "markdown",
 }
 
-_embedder = None
-
-
-def get_embedder():
-    """Lazily load FastEmbed model."""
-    global _embedder
-    if _embedder is None:
-        os.environ["TOKENIZERS_PARALLELISM"] = "false"
-        try:
-            from fastembed import TextEmbedding
-            _embedder = TextEmbedding(model_name=EMBEDDING_MODEL_NAME)
-        except Exception as e:
-            logger.error("Failed to initialize FastEmbed in code_indexer: %s", e)
-            _embedder = None
-    return _embedder
-
-
 def ensure_db_schema(conn: sqlite3.Connection):
     """
     Ensure all hybrid tables, virtual tables, triggers, and indices exist.
     Applies explicit BEFORE DELETE trigger on code_chunks to delete from vec_code_chunks
     to prevent ghost vectors.
     """
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA foreign_keys = ON;")
     with conn:
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        conn.execute("PRAGMA foreign_keys = ON;")
 
         # 1. Repositories table
         conn.execute("""
@@ -156,15 +164,18 @@ def ensure_db_schema(conn: sqlite3.Connection):
         """)
 
 
-def get_db_connection(db_path: str = WORKSPACES_DB_PATH) -> sqlite3.Connection:
+def get_db_connection(db_path: str = WORKSPACES_DB_PATH, init_schema: bool = True) -> sqlite3.Connection:
     """Connect to SQLite database and register sqlite-vec extension."""
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     import sqlite_vec
     conn = sqlite3.connect(db_path, timeout=5.0)
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA foreign_keys = ON;")
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)
-    ensure_db_schema(conn)
+    if init_schema:
+        ensure_db_schema(conn)
     return conn
 
 
@@ -209,18 +220,16 @@ class ASTChunker:
     @classmethod
     def _chunk_python(cls, rel_path: str, content: str, lines: List[str]) -> List[Dict[str, Any]]:
         """Chunk Python code using Tree-sitter or native ast module."""
-        # Try tree-sitter python first
-        try:
-            import tree_sitter_python
-            from tree_sitter import Language, Parser
-            py_lang = Language(tree_sitter_python.language())
-            parser = Parser(py_lang)
-            tree = parser.parse(content.encode("utf-8"))
-            chunks = cls._extract_ts_nodes(rel_path, tree.root_node, lines, "python")
-            if chunks:
-                return chunks
-        except Exception:
-            pass
+        if _ts_py is not None and _TSLanguage is not None and _TSParser is not None:
+            try:
+                py_lang = _TSLanguage(_ts_py.language())
+                parser = _TSParser(py_lang)
+                tree = parser.parse(content.encode("utf-8"))
+                chunks = cls._extract_ts_nodes(rel_path, tree.root_node, lines, "python")
+                if chunks:
+                    return chunks
+            except Exception:
+                pass
 
         # Fallback to standard library ast module
         try:
@@ -284,15 +293,15 @@ class ASTChunker:
     @classmethod
     def _chunk_tree_sitter_js(cls, rel_path: str, content: str, lines: List[str]) -> List[Dict[str, Any]]:
         """Chunk JavaScript/TypeScript with tree-sitter-javascript if available."""
-        try:
-            import tree_sitter_javascript
-            from tree_sitter import Language, Parser
-            js_lang = Language(tree_sitter_javascript.language())
-            parser = Parser(js_lang)
-            tree = parser.parse(content.encode("utf-8"))
-            return cls._extract_ts_nodes(rel_path, tree.root_node, lines, "javascript")
-        except Exception:
-            return []
+        if _ts_js is not None and _TSLanguage is not None and _TSParser is not None:
+            try:
+                js_lang = _TSLanguage(_ts_js.language())
+                parser = _TSParser(js_lang)
+                tree = parser.parse(content.encode("utf-8"))
+                return cls._extract_ts_nodes(rel_path, tree.root_node, lines, "javascript")
+            except Exception:
+                return []
+        return []
 
     @classmethod
     def _extract_ts_nodes(cls, rel_path: str, root_node, lines: List[str], lang: str) -> List[Dict[str, Any]]:
@@ -469,13 +478,18 @@ class IncrementalGitIndexer:
             return {"diverged": False, "is_git": False}
 
         repo_root, repo_name, head_commit = info
-        conn = get_db_connection(self.db_path)
+        conn = get_db_connection(self.db_path, init_schema=False)
         try:
-            row = conn.execute(
-                "SELECT last_indexed_commit FROM code_repos WHERE repo_path = ?",
-                (repo_root,)
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='code_repos'"
             ).fetchone()
-            last_commit = row[0] if row else None
+            last_commit = None
+            if has_table:
+                row = conn.execute(
+                    "SELECT last_indexed_commit FROM code_repos WHERE repo_path = ?",
+                    (repo_root,),
+                ).fetchone()
+                last_commit = row[0] if row else None
             diverged = (last_commit != head_commit)
             return {
                 "diverged": diverged,
@@ -490,86 +504,105 @@ class IncrementalGitIndexer:
 
     def index_repository(self, target_dir: str, force: bool = False) -> Dict[str, Any]:
         """
-        Index git repository incrementally based on commit delta.
+        Index git repository incrementally based on commit delta under a per-repo lock.
+        All chunking and embedding run before opening the atomic DB write transaction.
         """
-        div_info = self.check_commit_divergence(target_dir)
-        if not div_info.get("is_git"):
+        info = self.get_repo_info(target_dir)
+        if not info:
             return {"status": "error", "message": "Not a git repository"}
 
-        repo_root = div_info["repo_path"]
-        repo_name = div_info["repo_name"]
-        last_commit = div_info["last_commit"]
-        head_commit = div_info["head_commit"]
+        repo_root, repo_name, head_commit = info
+        with _get_repo_lock(repo_root):
+            div_info = self.check_commit_divergence(repo_root)
+            last_commit = div_info["last_commit"]
 
-        if not div_info["diverged"] and not force:
-            return {"status": "unchanged", "repo_path": repo_root, "head_commit": head_commit}
+            if not div_info["diverged"] and not force:
+                return {"status": "unchanged", "repo_path": repo_root, "head_commit": head_commit}
 
-        conn = get_db_connection(self.db_path)
-        try:
-            # Ensure repo entry
-            with conn:
-                cur = conn.cursor()
-                cur.execute(
-                    "INSERT INTO code_repos (repo_path, repo_name, last_indexed_commit) VALUES (?, ?, ?) "
-                    "ON CONFLICT(repo_path) DO UPDATE SET repo_name = excluded.repo_name",
-                    (repo_root, repo_name, None),
-                )
-                row = cur.execute("SELECT id FROM code_repos WHERE repo_path = ?", (repo_root,)).fetchone()
-                repo_id = row[0]
+            conn = get_db_connection(self.db_path)
+            try:
+                with conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "INSERT INTO code_repos (repo_path, repo_name, last_indexed_commit) VALUES (?, ?, ?) "
+                        "ON CONFLICT(repo_path) DO UPDATE SET repo_name = excluded.repo_name",
+                        (repo_root, repo_name, None),
+                    )
+                    repo_id = cur.execute(
+                        "SELECT id FROM code_repos WHERE repo_path = ?", (repo_root,)
+                    ).fetchone()[0]
 
-            if last_commit is None or force:
-                # Full index
-                result = self._full_index(conn, repo_id, repo_root, head_commit)
-            else:
-                # Incremental index via git diff
-                result = self._incremental_diff_index(conn, repo_id, repo_root, last_commit, head_commit)
+                if last_commit is None or force:
+                    return self._full_index(conn, repo_id, repo_root, head_commit)
+                return self._incremental_diff_index(conn, repo_id, repo_root, last_commit, head_commit)
+            finally:
+                conn.close()
 
-            with conn:
-                conn.execute(
-                    "UPDATE code_repos SET last_indexed_commit = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                    (head_commit, repo_id),
-                )
-
-            return result
-        finally:
-            conn.close()
-
-    def _full_index(self, conn: sqlite3.Connection, repo_id: int, repo_root: str, head_commit: str) -> Dict[str, Any]:
-        """Index all tracked files in git repository."""
-        # 1. Clear old chunks for repo (triggers trg_code_chunks_bd to clean vec_code_chunks)
-        with conn:
-            conn.execute("DELETE FROM code_chunks WHERE repo_id = ?", (repo_id,))
-
-        # 2. Get git ls-files
-        ls_res = subprocess.run(
-            ["git", "ls-files"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        files = [f.strip() for f in ls_res.stdout.splitlines() if f.strip()]
-
-        all_chunks: List[Dict[str, Any]] = []
-        for rel_path in files:
+    def _chunk_files(self, repo_id: int, repo_root: str, rel_paths: List[str]) -> List[Dict[str, Any]]:
+        chunks: List[Dict[str, Any]] = []
+        for rel_path in rel_paths:
             ext = Path(rel_path).suffix.lower()
             if ext not in SUPPORTED_EXTENSIONS:
                 continue
             abs_path = os.path.join(repo_root, rel_path)
+            if not os.path.isfile(abs_path) or os.path.islink(abs_path):
+                continue
             try:
-                with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read()
+                if os.path.getsize(abs_path) > MAX_INDEX_FILE_BYTES:
+                    continue
+                with open(abs_path, "rb") as fb:
+                    raw = fb.read()
+                if b"\x00" in raw[:4096]:
+                    continue
+                content = raw.decode("utf-8", errors="replace")
                 file_chunks = ASTChunker.chunk_file(rel_path, content)
                 file_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
                 for c in file_chunks:
                     c["repo_id"] = repo_id
                     c["file_path"] = rel_path
                     c["file_hash"] = file_hash
-                    all_chunks.append(c)
+                    chunks.append(c)
             except Exception as e:
                 logger.debug("Failed reading %s: %s", abs_path, e)
+        return chunks
 
-        self._batch_insert_chunks(conn, all_chunks)
+    def _compute_embeddings(self, chunks: List[Dict[str, Any]]) -> List[List[float]]:
+        if not chunks:
+            return []
+        embedder = get_embedder()
+        if embedder is None:
+            raise RuntimeError("Embedder unavailable; aborting index to prevent zero-vector poisoning")
+        texts = [f"{c['symbol_breadcrumb']}\n{c['content']}" for c in chunks]
+        embeddings: List[List[float]] = []
+        batch_size = 64
+        for i in range(0, len(texts), batch_size):
+            batch_embs = list(embedder.embed(texts[i:i + batch_size]))
+            embeddings.extend([b.tolist() for b in batch_embs])
+        if len(embeddings) != len(chunks):
+            raise RuntimeError(f"Embedding count mismatch ({len(embeddings)} != {len(chunks)})")
+        return embeddings
+
+    def _full_index(self, conn: sqlite3.Connection, repo_id: int, repo_root: str, head_commit: str) -> Dict[str, Any]:
+        """Atomically index all tracked files in git repository."""
+        ls_res = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+        )
+        files = [p.decode("utf-8", errors="replace") for p in ls_res.stdout.split(b"\x00") if p]
+        all_chunks = self._chunk_files(repo_id, repo_root, files)
+        embeddings = self._compute_embeddings(all_chunks)
+
+        import sqlite_vec
+        with conn:
+            conn.execute("DELETE FROM code_chunks WHERE repo_id = ?", (repo_id,))
+            cur = conn.cursor()
+            self._insert_chunks_in_txn(cur, sqlite_vec, all_chunks, embeddings)
+            conn.execute(
+                "UPDATE code_repos SET last_indexed_commit = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (head_commit, repo_id),
+            )
         return {
             "status": "indexed_full",
             "repo_path": repo_root,
@@ -585,64 +618,59 @@ class IncrementalGitIndexer:
         last_commit: str,
         head_commit: str,
     ) -> Dict[str, Any]:
-        """Index only added/modified files and delete removed files based on git diff."""
+        """Index only changed files from git diff -z; fall back to full index on invalid last_commit."""
         diff_res = subprocess.run(
-            ["git", "diff", "--name-status", last_commit, head_commit],
+            ["git", "diff", "--name-status", "-z", last_commit, head_commit],
             cwd=repo_root,
             capture_output=True,
-            text=True,
-            check=True,
         )
-        diff_lines = diff_res.stdout.strip().splitlines()
+        if diff_res.returncode != 0:
+            logger.warning("git diff failed (%s..%s); falling back to full index", last_commit, head_commit)
+            return self._full_index(conn, repo_id, repo_root, head_commit)
 
-        deleted_files = []
-        modified_or_added_files = []
+        tokens = [t.decode("utf-8", errors="replace") for t in diff_res.stdout.split(b"\x00") if t]
+        deleted_files: List[str] = []
+        modified_or_added_files: List[str] = []
 
-        for line in diff_lines:
-            parts = line.split(maxsplit=2)
-            if not parts:
+        idx = 0
+        while idx < len(tokens):
+            status_tok = tokens[idx]
+            idx += 1
+            if not status_tok:
                 continue
-            status = parts[0][0]
-            if status == "D":
-                deleted_files.append(parts[1])
-            elif status in ("M", "A"):
-                modified_or_added_files.append(parts[1])
-            elif status == "R":  # Rename: R100 old_path new_path
-                if len(parts) >= 3:
-                    deleted_files.append(parts[1])
-                    modified_or_added_files.append(parts[2])
+            code = status_tok[0]
+            if code in ("R", "C"):
+                if idx + 1 < len(tokens):
+                    old_path, new_path = tokens[idx], tokens[idx + 1]
+                    idx += 2
+                    if code == "R":
+                        deleted_files.append(old_path)
+                    modified_or_added_files.append(new_path)
+            elif idx < len(tokens):
+                path = tokens[idx]
+                idx += 1
+                if code == "D":
+                    deleted_files.append(path)
+                elif code in ("M", "A", "T"):
+                    modified_or_added_files.append(path)
 
-        # Delete chunks for removed or modified files
         files_to_purge = set(deleted_files + modified_or_added_files)
+        new_chunks = self._chunk_files(repo_id, repo_root, modified_or_added_files)
+        embeddings = self._compute_embeddings(new_chunks)
+
+        import sqlite_vec
         with conn:
             for fpath in files_to_purge:
                 conn.execute(
                     "DELETE FROM code_chunks WHERE repo_id = ? AND file_path = ?",
                     (repo_id, fpath),
                 )
-
-        new_chunks = []
-        for rel_path in modified_or_added_files:
-            ext = Path(rel_path).suffix.lower()
-            if ext not in SUPPORTED_EXTENSIONS:
-                continue
-            abs_path = os.path.join(repo_root, rel_path)
-            if not os.path.exists(abs_path):
-                continue
-            try:
-                with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read()
-                file_chunks = ASTChunker.chunk_file(rel_path, content)
-                file_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-                for c in file_chunks:
-                    c["repo_id"] = repo_id
-                    c["file_path"] = rel_path
-                    c["file_hash"] = file_hash
-                    new_chunks.append(c)
-            except Exception as e:
-                logger.debug("Failed reading %s: %s", abs_path, e)
-
-        self._batch_insert_chunks(conn, new_chunks)
+            cur = conn.cursor()
+            self._insert_chunks_in_txn(cur, sqlite_vec, new_chunks, embeddings)
+            conn.execute(
+                "UPDATE code_repos SET last_indexed_commit = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (head_commit, repo_id),
+            )
         return {
             "status": "indexed_incremental",
             "repo_path": repo_root,
@@ -652,59 +680,34 @@ class IncrementalGitIndexer:
             "new_chunks_count": len(new_chunks),
         }
 
-    def _batch_insert_chunks(self, conn: sqlite3.Connection, chunks: List[Dict[str, Any]]):
-        """Compute embeddings and insert chunks into code_chunks & vec_code_chunks."""
-        if not chunks:
-            return
-
-        embedder = get_embedder()
-        import sqlite_vec
-
-        # Prepare text representation for embedding: breadcrumb + content
-        texts_to_embed = [
-            f"{c['symbol_breadcrumb']}\n{c['content']}"
-            for c in chunks
-        ]
-
-        embeddings = []
-        batch_size = 64
-        for i in range(0, len(texts_to_embed), batch_size):
-            batch = texts_to_embed[i:i + batch_size]
-            if embedder:
-                batch_embs = list(embedder.embed(batch))
-                embeddings.extend([b.tolist() for b in batch_embs])
-            else:
-                embeddings.extend([[0.0] * 384 for _ in batch])
-
-        with conn:
-            cur = conn.cursor()
-            for chunk, emb in zip(chunks, embeddings):
-                cur.execute(
-                    """
-                    INSERT INTO code_chunks (
-                        repo_id, file_path, language, symbol_breadcrumb,
-                        symbol_type, start_line, end_line, content, token_count, file_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        chunk["repo_id"],
-                        chunk["file_path"],
-                        chunk["language"],
-                        chunk["symbol_breadcrumb"],
-                        chunk["symbol_type"],
-                        chunk["start_line"],
-                        chunk["end_line"],
-                        chunk["content"],
-                        chunk.get("token_count", 0),
-                        chunk["file_hash"],
-                    ),
-                )
-                chunk_id = cur.lastrowid
-                emb_bytes = sqlite_vec.serialize_float32(emb)
-                cur.execute(
-                    "INSERT INTO vec_code_chunks (chunk_id, embedding) VALUES (?, ?)",
-                    (chunk_id, emb_bytes),
-                )
+    @staticmethod
+    def _insert_chunks_in_txn(cur: sqlite3.Cursor, sqlite_vec_mod, chunks: List[Dict[str, Any]], embeddings: List[List[float]]):
+        for chunk, emb in zip(chunks, embeddings):
+            cur.execute(
+                """
+                INSERT INTO code_chunks (
+                    repo_id, file_path, language, symbol_breadcrumb,
+                    symbol_type, start_line, end_line, content, token_count, file_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    chunk["repo_id"],
+                    chunk["file_path"],
+                    chunk["language"],
+                    chunk["symbol_breadcrumb"],
+                    chunk["symbol_type"],
+                    chunk["start_line"],
+                    chunk["end_line"],
+                    chunk["content"],
+                    chunk.get("token_count", 0),
+                    chunk["file_hash"],
+                ),
+            )
+            chunk_id = cur.lastrowid
+            cur.execute(
+                "INSERT INTO vec_code_chunks (chunk_id, embedding) VALUES (?, ?)",
+                (chunk_id, sqlite_vec_mod.serialize_float32(emb)),
+            )
 
 
 def main():

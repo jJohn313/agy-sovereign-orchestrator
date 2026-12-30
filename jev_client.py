@@ -6,8 +6,9 @@ Sub-200ms deterministic routing and gating layer for AGY CLI environment.
 import os
 import json
 import logging
+import urllib.request
+import urllib.error
 from typing import Dict, Any, List, Optional
-import requests
 
 logger = logging.getLogger("agy.jev_client")
 
@@ -86,7 +87,7 @@ class JevClient:
         self.timeout = timeout
 
     def _post(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Perform HTTP POST with strict timeout and fallback handling."""
+        """Perform HTTP POST via stdlib urllib with strict timeout and fallback handling."""
         if not self.api_key:
             return None
 
@@ -97,21 +98,21 @@ class JevClient:
         }
 
         try:
-            response = requests.post(
+            req = urllib.request.Request(
                 self.api_url,
-                json=payload,
+                data=json.dumps(payload).encode("utf-8"),
                 headers=headers,
-                timeout=self.timeout,
+                method="POST",
             )
-            response.raise_for_status()
-            return response.json()
-        except (requests.RequestException, requests.Timeout, ValueError) as err:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
             logger.warning("Jev request failed or timed out (%s): %s", type(err).__name__, err)
             return None
 
     def _parse_scores(self, data: Optional[Dict[str, Any]], expected_keys: List[str]) -> Dict[str, float]:
         """Extract float scores from various potential Jev response formats."""
-        if not data:
+        if not isinstance(data, dict):
             return {}
 
         results: Dict[str, float] = {}
@@ -132,13 +133,16 @@ class JevClient:
         for key in expected_keys:
             if key in found_dict:
                 val = found_dict[key]
-                if isinstance(val, (int, float)):
+                if isinstance(val, bool):
+                    results[key] = 1.0 if val else 0.0
+                elif isinstance(val, (int, float)):
                     results[key] = float(val)
                 elif isinstance(val, dict):
                     score = val.get("score", val.get("probability", val.get("confidence", val.get("value", 0.0))))
-                    results[key] = float(score)
-                elif isinstance(val, bool):
-                    results[key] = 1.0 if val else 0.0
+                    try:
+                        results[key] = float(score)
+                    except (TypeError, ValueError):
+                        results[key] = 0.0
                 elif isinstance(val, str):
                     try:
                         results[key] = float(val)

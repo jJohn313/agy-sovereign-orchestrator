@@ -9,51 +9,51 @@ and evaluates durable knowledge filtering with DeBERTa-v3 to write to Mem0.
 import sys
 import os
 import json
-import re
-import subprocess
 
-ORCH_DIR = "/home/john/.config/agy/orchestrator"
+ORCH_DIR = os.path.dirname(os.path.abspath(__file__))
 if ORCH_DIR not in sys.path:
     sys.path.insert(0, ORCH_DIR)
 
 from daemon import DaemonClient
-
-
-def extract_user_request(raw_text: str) -> str:
-    if not raw_text:
-        return ""
-    match = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw_text, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-    return raw_text.strip()
+from hook_pre_invocation import extract_user_request, is_mem0_bypass, read_transcript_tail_lines
 
 
 def inspect_recent_transcript(transcript_path: str):
-    """Extract latest prompt and actions from transcript."""
+    """Extract latest prompt and chronological actions from transcript tail."""
     if not transcript_path or not os.path.exists(transcript_path):
         return None, []
     try:
-        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-        user_prompt = ""
-        actions = []
-        for line in reversed(lines):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                data = json.loads(line)
-                stype = data.get("type")
-                if stype == "USER_INPUT" and not user_prompt:
-                    user_prompt = extract_user_request(data.get("content", ""))
-                    break
-                elif stype == "PLANNER_RESPONSE":
-                    if "tool_calls" in data:
-                        for tc in data.get("tool_calls", []):
-                            actions.append(tc.get("name", ""))
-            except Exception:
-                continue
-        return user_prompt, actions
+        file_size = os.path.getsize(transcript_path)
+        for is_tail in (True, False):
+            lines = (
+                read_transcript_tail_lines(transcript_path)
+                if is_tail
+                else open(transcript_path, "r", encoding="utf-8", errors="ignore").read().splitlines()
+            )
+            user_prompt = ""
+            actions = []
+            for line in reversed(lines):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                    if not isinstance(data, dict):
+                        continue
+                    stype = data.get("type")
+                    if stype == "USER_INPUT" and not user_prompt:
+                        user_prompt = extract_user_request(data.get("content", ""))
+                        break
+                    elif stype == "PLANNER_RESPONSE":
+                        for tc in (data.get("tool_calls") or []):
+                            if isinstance(tc, dict):
+                                actions.append(tc.get("name", ""))
+                except Exception:
+                    continue
+            if user_prompt or not is_tail or file_size <= 262144:
+                actions.reverse()
+                return user_prompt, actions
+        return None, []
     except Exception:
         return None, []
 
@@ -65,23 +65,32 @@ def main():
             print("{}")
             return
         payload = json.loads(raw_input)
+        if not isinstance(payload, dict):
+            print("{}")
+            return
     except Exception:
         print("{}")
         return
 
     transcript_path = payload.get("transcriptPath", "")
+    if not isinstance(transcript_path, str):
+        transcript_path = ""
     workspace_paths = payload.get("workspacePaths", [])
-    cwd = workspace_paths[0] if workspace_paths else os.getcwd()
+    cwd = (
+        workspace_paths[0]
+        if isinstance(workspace_paths, list) and workspace_paths and isinstance(workspace_paths[0], str)
+        else os.getcwd()
+    )
 
     user_prompt, actions = inspect_recent_transcript(transcript_path)
     if not user_prompt:
         print("{}")
         return
 
+    hook = None
     try:
         # Enforce zero-persistence / Mem0 bypass pragma
-        prompt_lower = user_prompt.lower()
-        if any(tag in prompt_lower for tag in ["mem0_bypass", "zero_persistence", "mem0 bypass", "zero persistence", "mem0 directive", "do not log this session"]):
+        if is_mem0_bypass(user_prompt):
             print("{}")
             return
 
@@ -89,27 +98,23 @@ def main():
         keywords = ["remember", "always", "never", "preference", "rule", "policy", "config", "architectural", "invariant"]
         if any(kw in user_prompt.lower() for kw in keywords):
             client = DaemonClient()
-            client.ensure_daemon()
             resp = client.send_request({
                 "action": "filter_post_turn",
                 "user_prompt": user_prompt,
                 "summary": f"Executed actions: {', '.join(actions) if actions else 'Discussion'}",
             })
-            if resp and resp.get("is_durable_knowledge", 0.0) >= 0.85:
-                # Add to Mem0
-                subprocess.run(
-                    ["mem0-cli", "add", f"User Directive: {user_prompt}"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                )
+            if resp and float(resp.get("is_durable_knowledge", 0.0)) > 0.85:
+                from post_turn_hook import PostTurnHook
+                hook = PostTurnHook()
+                hook._consolidate_and_commit_memory(f"User Directive: {user_prompt}")
     except Exception:
         pass
 
     try:
         # Detect commit divergence or workspace modifications and dispatch async reindexing
-        from post_turn_hook import PostTurnHook
-        hook = PostTurnHook()
+        if hook is None:
+            from post_turn_hook import PostTurnHook
+            hook = PostTurnHook()
         hook.detect_changes_and_reindex(cwd=cwd)
     except Exception:
         pass
