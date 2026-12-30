@@ -447,7 +447,12 @@ class PostTurnHook:
         Phase 4: Downstream Write-Gate & Dual-Mode Change Detection.
         """
         target_cwd = os.path.abspath(cwd or os.getcwd())
-        resolved_session_id = session_id or os.getenv("AGY_SESSION_ID") or target_cwd
+        resolved_session_id = (
+            session_id
+            or os.getenv("AGY_SESSION_ID")
+            or os.getenv("AGY_CONVERSATION_ID")
+            or target_cwd
+        )
 
         # Record cache telemetry if hash is available
         cache_telemetry = {}

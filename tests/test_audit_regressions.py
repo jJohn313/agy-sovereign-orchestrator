@@ -253,6 +253,51 @@ class TestAuditRegressions(unittest.TestCase):
             priv = next(s for s in rs_syms if s["name"] == "Priv")
             self.assertFalse(priv["sig"].startswith("pub "))
 
+    def test_hook_pre_invocation_silent_on_zero_signal(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tf:
+            tf.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>thanks</USER_REQUEST>"}) + "\n")
+            tpath = tf.name
+        try:
+            payload = json.dumps({"invocationNum": 1, "transcriptPath": tpath, "workspacePaths": ["/tmp"]})
+            mock_client = MagicMock()
+            mock_client.pre_turn.return_value = {
+                "scores": {"needs_git": 0.0, "needs_filesystem": 0.0, "needs_terminal": 0.0, "needs_codebase_search": 0.0, "needs_user_memory": 0.0},
+                "fix_directive": "",
+                "skill_directive": "",
+            }
+            buf = io.StringIO()
+            with patch("sys.stdin", io.StringIO(payload)), \
+                 patch("sys.stdout", buf), \
+                 patch("hook_pre_invocation.DaemonClient", return_value=mock_client), \
+                 patch("hook_pre_invocation.subprocess.run", return_value=MagicMock(returncode=1, stdout="")), \
+                 patch("hook_pre_invocation.os.path.exists", side_effect=lambda p: p == tpath):
+                hook_pre_invocation.main()
+            self.assertEqual(json.loads(buf.getvalue()), {"injectSteps": []})
+        finally:
+            os.unlink(tpath)
+
+    def test_orchestrator_append_only_tools_and_compact_l4a(self):
+        mock_daemon = MagicMock()
+        mock_retriever = MagicMock()
+        mock_retriever.retrieve.return_value = {"codebase_matches": [], "mem0_matches": [], "formatted_context": ""}
+        mock_post = MagicMock()
+        mock_post.process_turn_completion.return_value = {"durable_score": 0.0, "committed": False, "cache_telemetry": {}}
+        orch = AgyOrchestrator(daemon_client=mock_daemon, retriever=mock_retriever, post_turn_hook=mock_post)
+
+        # Turn 1 mounts terminal only
+        mock_daemon.send_request.return_value = {"scores": {"needs_terminal": 0.9, "needs_git": 0.0}}
+        r1 = orch.process_turn("run tests", cwd="/tmp", session_id="kv_sess_1")
+        # Turn 2 mounts git as well -> terminal stays BEFORE git (append-only)
+        mock_daemon.send_request.return_value = {"scores": {"needs_terminal": 0.0, "needs_git": 0.9}}
+        r2 = orch.process_turn("git status", cwd="/tmp", session_id="kv_sess_1")
+
+        self.assertEqual(r1["active_tools"][:2], ["ponytail", "enable_capability"])
+        self.assertEqual(r2["active_tools"][:len(r1["active_tools"])], r1["active_tools"])
+        self.assertGreater(len(r2["active_tools"]), len(r1["active_tools"]))
+        sys_msg = r2["messages"][0]["content"]
+        self.assertNotIn("custom_home_scripts", sys_msg)
+        self.assertIn("repo_roots", sys_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

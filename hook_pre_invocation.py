@@ -160,13 +160,11 @@ def main():
             except Exception as e:
                 pass
 
-        # Phase 3: Build Injected Directives
-        gating_summary = ", ".join(f"{k.replace('needs_', '')}={v:.2f}" for k, v in scores.items())
-        directive_parts = [
-            f"[Sovereign Orchestrator | DeBERTa-v3 Neural Gating Active]",
-            f"Gating: {gating_summary}",
-            "Mandatory Policies: Ponytail minimal diff policy strictly enforced (no redundant prose, minimal targeted edits, stdlib/native first). Silent reuse-first gate. Search before reading whole files.",
-        ]
+        # Phase 3: Build compact ephemeral directives (silent on zero-signal turns)
+        active_gates = [f"{k.replace('needs_', '')}={v:.2f}" for k, v in scores.items() if v > 0.50]
+        directive_parts = []
+        if active_gates:
+            directive_parts.append(f"[Sovereign Orchestrator] Active gates: {', '.join(active_gates)}")
 
         if pre_scope_text:
             directive_parts.append(pre_scope_text)
@@ -265,6 +263,10 @@ def main():
                 f"{thread_directive}"
                 f"Do not wait for terminal input at the desk."
             )
+
+        if not directive_parts:
+            print(json.dumps({"injectSteps": []}))
+            return
 
         injected_message = "\n".join(directive_parts)
 

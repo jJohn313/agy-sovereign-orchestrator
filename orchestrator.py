@@ -182,6 +182,7 @@ class PromptPrefixStabilizer:
         invariant_tools: List[Dict[str, Any]],
         dynamic_active_tools: List[Dict[str, Any]],
         l4a_static_invariants: Union[Dict[str, Any], str],
+        preserve_order: bool = False,
     ) -> str:
         """
         Computes a canonical SHA-256 digest of the static prefix (L1 through L4a).
@@ -193,12 +194,10 @@ class PromptPrefixStabilizer:
             else l4a_static_invariants.strip()
         )
 
-        # Sort dynamic tools deterministically
-        sorted_dynamic = sorted(
-            [t for t in dynamic_active_tools if t.get("name") not in ("ponytail", "enable_capability")],
-            key=lambda x: x.get("name", ""),
-        )
-        all_tools = list(invariant_tools) + sorted_dynamic
+        dynamic = [t for t in dynamic_active_tools if t.get("name") not in ("ponytail", "enable_capability")]
+        if not preserve_order:
+            dynamic.sort(key=lambda x: x.get("name", ""))
+        all_tools = list(invariant_tools) + dynamic
 
         prefix_repr = {
             "l1_directive": system_directive.strip(),
@@ -272,12 +271,13 @@ class PromptPrefixStabilizer:
         l4a_static_invariants: Union[Dict[str, Any], str],
         l4b_volatile_state: Optional[Union[Dict[str, Any], str]] = None,
         dynamic_turn_payload: str = "",
+        preserve_order: bool = False,
     ) -> Dict[str, Any]:
         """
         Deterministic ordering:
         [1. Static System Directives]
         [2. Permanent Invariant Tools] (ponytail + enable_capability)
-        [3. Sorted Active Tool Schemas] (alphabetically sorted by name)
+        [3. Active Tool Schemas] (sorted by default, or append-only with preserve_order=True)
         [4. Static Core Invariants]
         [5. Dynamic Turn Payload]
         """
@@ -287,15 +287,14 @@ class PromptPrefixStabilizer:
             invariant_tools=invariant_tools,
             dynamic_active_tools=dynamic_active_tools,
             l4a_static_invariants=l4a_static_invariants,
+            preserve_order=preserve_order,
         )
 
-        # Sort active dynamic tools deterministically by name
-        sorted_dynamic = sorted(
-            [t for t in dynamic_active_tools if t.get("name") not in ("ponytail", "enable_capability")],
-            key=lambda x: x.get("name", ""),
-        )
+        dynamic = [t for t in dynamic_active_tools if t.get("name") not in ("ponytail", "enable_capability")]
+        if not preserve_order:
+            dynamic.sort(key=lambda x: x.get("name", ""))
 
-        all_ordered_tools = list(invariant_tools) + sorted_dynamic
+        all_ordered_tools = list(invariant_tools) + dynamic
 
         canonical_l4a = (
             cls.canonicalize_for_cache(l4a_static_invariants)
@@ -352,6 +351,7 @@ class AgyOrchestrator:
             registry=self.registry,
         )
         self.daemon_client = daemon_client or DaemonClient()
+        self._session_dynamic_tools: Dict[str, List[Dict[str, Any]]] = {}
 
     def _default_tool_executor(self, call: ToolCall) -> str:
         """Fallback tool executor with sanitized log folding."""
@@ -662,31 +662,26 @@ class AgyOrchestrator:
             max_k=effective_max_k,
         )
 
-        # Phase 3: Ephemeral Per-Turn Tool Scoping (Fix 6)
-        # Turn Reset Rule: reset active tools strictly to baseline invariants
-        active_tools = self.registry.get_baseline_schemas()
+        # Phase 3: KV-Cache-Safe Append-Only Session Tool Scoping
+        resolved_sid = session_id or os.getenv("AGY_SESSION_ID") or os.getenv("AGY_CONVERSATION_ID") or os.path.abspath(cwd)
+        baseline_tools = self.registry.get_baseline_schemas()
+        mounted_dynamic = list(self._session_dynamic_tools.get(resolved_sid, []))
+        seen_names = {t.get("name") for t in baseline_tools} | {t.get("name") for t in mounted_dynamic}
 
-        # Dynamically mount tools ONLY for this turn
-        if pre_scores.get("needs_git", 0.0) > JEV_TOOL_MOUNT_THRESHOLD:
-            for s in self.registry.get_schema("git"):
-                if s not in active_tools:
-                    active_tools.append(s)
+        for gate_key, cap_name in (
+            ("needs_git", "git"),
+            ("needs_filesystem", "filesystem"),
+            ("needs_terminal", "terminal"),
+        ):
+            if pre_scores.get(gate_key, 0.0) > JEV_TOOL_MOUNT_THRESHOLD:
+                for s in self.registry.get_schema(cap_name):
+                    sname = s.get("name")
+                    if sname not in seen_names:
+                        mounted_dynamic.append(s)
+                        seen_names.add(sname)
 
-        if pre_scores.get("needs_filesystem", 0.0) > JEV_TOOL_MOUNT_THRESHOLD:
-            for s in self.registry.get_schema("filesystem"):
-                if s not in active_tools:
-                    active_tools.append(s)
-
-        if pre_scores.get("needs_terminal", 0.0) > JEV_TOOL_MOUNT_THRESHOLD:
-            for s in self.registry.get_schema("terminal"):
-                if s not in active_tools:
-                    active_tools.append(s)
-
-        # Sort dynamic tools alphabetically for prefix cache stabilization
-        invariant_names = ("ponytail", "enable_capability")
-        invariants = [t for t in active_tools if t.get("name") in invariant_names]
-        dynamic = sorted([t for t in active_tools if t.get("name") not in invariant_names], key=lambda x: x.get("name", ""))
-        active_tools = invariants + dynamic
+        self._session_dynamic_tools[resolved_sid] = mounted_dynamic
+        active_tools = list(baseline_tools) + mounted_dynamic
 
         # Adaptive Output Directive (Section 5.B)
         mode_directive = AdaptiveOutputEngine.get_mode_directive(user_prompt)
@@ -699,15 +694,25 @@ class AgyOrchestrator:
         elif repo_intel_overview:
             turn_prompt = f"{repo_intel_overview}\n\n{turn_prompt}"
 
-        # 1. Prepare L4a (Static Invariants from Registry)
+        # 1. Prepare compact, stable L4a (root dirs + invariants; avoids busting KV cache on new scripts/repos)
+        home_dir = os.path.expanduser("~")
         l4a_static = {
-            "repositories": self.registry.system_anchors.get("repositories", []),
-            "workspace_paths": self.registry.system_anchors.get("workspace_paths", []),
-            "config_hubs": self.registry.system_anchors.get("config_hubs", []),
-            "custom_home_scripts": [
-                {"name": s["name"], "path": s["path"]}
-                for s in self.registry.system_anchors.get("custom_home_scripts", [])
+            "repo_roots": [
+                p for p in (
+                    os.path.join(home_dir, "1_Projects"),
+                    os.path.join(home_dir, "Repositories"),
+                    os.path.join(home_dir, "Projects"),
+                ) if os.path.isdir(p)
             ],
+            "script_roots": [
+                p for p in (
+                    os.path.join(home_dir, "scripts"),
+                    os.path.join(home_dir, "tools"),
+                    os.path.join(home_dir, "bin"),
+                    os.path.join(home_dir, ".local", "bin"),
+                ) if os.path.isdir(p)
+            ],
+            "config_hubs": self.registry.system_anchors.get("config_hubs", []),
             "invariants": [
                 "ponytail minimal diff policy active",
                 "enable_capability hot-loader active",
@@ -718,14 +723,15 @@ class AgyOrchestrator:
         # 2. Extract L4b (Volatile State)
         l4b_volatile = PromptPrefixStabilizer.get_volatile_workspace_state(cwd=cwd)
 
-        # 3. Phase 3: Assemble All Prompt Layers
+        # 3. Phase 3: Assemble All Prompt Layers (preserve append-only session tool order)
         assembled = PromptPrefixStabilizer.assemble_prompt_layers(
             system_directive=STATIC_SYSTEM_DIRECTIVE,
-            invariant_tools=self.registry.get_baseline_schemas(),
-            dynamic_active_tools=active_tools,
+            invariant_tools=baseline_tools,
+            dynamic_active_tools=mounted_dynamic,
             l4a_static_invariants=l4a_static,
             l4b_volatile_state=l4b_volatile,
             dynamic_turn_payload=turn_prompt,
+            preserve_order=True,
         )
 
         logger.info("Prefix cache locked with digest: %s", assembled["prefix_cache_hash"][:16])
@@ -759,7 +765,7 @@ class AgyOrchestrator:
             mutated_paths=loop_result.get("mutated_paths", []),
             cwd=cwd,
             prefix_cache_hash=assembled.get("prefix_cache_hash"),
-            session_id=session_id,
+            session_id=resolved_sid,
         )
 
         return {
