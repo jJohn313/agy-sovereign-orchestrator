@@ -117,7 +117,7 @@ PLAYBOOKS: List[Dict[str, str]] = [
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 # Calibrated empirically for BAAI/bge-small-en-v1.5 (with query prefix) and DeBERTa-v3 NLI.
-DEFAULT_SKILL_THRESHOLD = 0.72
+DEFAULT_SKILL_THRESHOLD = 0.68
 DEFAULT_PLAYBOOK_THRESHOLD = 0.70
 DEFAULT_NLI_PLAYBOOK_THRESHOLD = 0.70
 MAX_AUTO_SKILLS = 3

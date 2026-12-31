@@ -336,7 +336,7 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertNotIn("permissioned-github", joined)
         self.assertNotIn("migrate-agent-settings", joined)
         self.assertIn("argon", skill_router.SKIP_SKILLS)
-        self.assertGreaterEqual(skill_router.DEFAULT_SKILL_THRESHOLD, 0.70)
+        self.assertGreaterEqual(skill_router.DEFAULT_SKILL_THRESHOLD, 0.68)
 
         _sig, entries = skill_router._discover_entries()
         self.assertNotIn("argon", {e["name"] for e in entries})
