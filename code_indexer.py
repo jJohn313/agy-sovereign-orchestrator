@@ -63,7 +63,6 @@ SUPPORTED_EXTENSIONS = {
     ".hpp": "cpp",
     ".rs": "rust",
     ".go": "go",
-    ".json": "json",
     ".yaml": "yaml",
     ".yml": "yaml",
     ".toml": "toml",
