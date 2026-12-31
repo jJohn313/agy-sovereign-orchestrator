@@ -32,7 +32,6 @@ py-modules = [
     "fix_ledger",
     "hook_post_invocation",
     "hook_pre_invocation",
-    "invoke_argon",
     "jev_client",
     "local_decision_engine",
     "mcp_installer",

@@ -31,11 +31,22 @@ CACHE_PATH = os.path.expanduser("~/.cache/agy/skill_router_cache.json")
 SKILL_DIRS = [
     os.path.expanduser("~/.gemini/skills"),
     os.path.expanduser("~/.gemini/config/plugins/ponytail/skills"),
-    os.path.expanduser("~/.gemini/antigravity-cli/builtin/skills"),
 ]
 
-# Skip meta-routers, already-always-on policies, and internal swarm-worker roles.
+# Only user-facing builtins actually registered in the CLI <skills> prompt.
+# Unlisted builtins (e.g. permissioned-github, migrate-agent-settings) exist on
+# disk with no distinguishing frontmatter flag and are gated internally by agy.
+BUILTIN_SKILLS_DIR = os.path.expanduser("~/.gemini/antigravity-cli/builtin/skills")
+BUILTIN_SKILL_ALLOWLIST = {
+    "agy-customizations",
+    "antigravity_guide",
+    "conversations",
+    "run-workflow",
+}
+
+# Skip meta-routers, deprecated workarounds, already-always-on policies, and internal swarm-worker roles.
 SKIP_SKILLS = {
+    "argon",
     "using-agent-skills",
     "ponytail",
     "ponytail-help",
@@ -48,7 +59,7 @@ SKIP_SKILLS = {
     "native_swarm_sizing",
 }
 
-CONFIRM_SKILLS = {"argon"}
+CONFIRM_SKILLS: set = set()
 
 # High-value multi-agent patterns that aren't represented by a single SKILL.md.
 # Ordered so narrower intents (e.g. diff review) win ties against broader repo audits.
@@ -106,31 +117,32 @@ PLAYBOOKS: List[Dict[str, str]] = [
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 # Calibrated empirically for BAAI/bge-small-en-v1.5 (with query prefix) and DeBERTa-v3 NLI.
-DEFAULT_SKILL_THRESHOLD = 0.63
-DEFAULT_PLAYBOOK_THRESHOLD = 0.63
+DEFAULT_SKILL_THRESHOLD = 0.72
+DEFAULT_PLAYBOOK_THRESHOLD = 0.70
 DEFAULT_NLI_PLAYBOOK_THRESHOLD = 0.70
 MAX_AUTO_SKILLS = 3
 MAX_CONFIRM_PLAYBOOKS = 1
 
 
-def _parse_frontmatter(path: str) -> Tuple[Optional[str], str]:
-    """Extract name and description from YAML frontmatter using stdlib only."""
+def _parse_frontmatter(path: str) -> Tuple[Optional[str], str, bool]:
+    """Extract name, description, and disable-model-invocation flag from YAML frontmatter."""
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read(4096)
     except OSError:
-        return None, ""
+        return None, "", False
 
     if not text.startswith("---"):
-        return None, ""
+        return None, "", False
     end = text.find("\n---", 3)
     if end == -1:
-        return None, ""
+        return None, "", False
 
     lines = text[3:end].splitlines()
     name: Optional[str] = None
     desc_parts: List[str] = []
     in_desc_block = False
+    model_disabled = False
 
     for line in lines:
         if in_desc_block:
@@ -143,6 +155,8 @@ def _parse_frontmatter(path: str) -> Tuple[Optional[str], str]:
 
         if line.startswith("name:"):
             name = line.split(":", 1)[1].strip().strip("\"'")
+        elif line.startswith("disable-model-invocation:"):
+            model_disabled = line.split(":", 1)[1].strip().lower() == "true"
         elif line.startswith("description:"):
             val = line.split(":", 1)[1].strip()
             if val in (">", ">-", "|", "|-", ""):
@@ -151,7 +165,22 @@ def _parse_frontmatter(path: str) -> Tuple[Optional[str], str]:
                 desc_parts.append(val.strip("\"'"))
 
     desc = " ".join(desc_parts).strip()
-    return name, desc
+    return name, desc, model_disabled
+
+
+def _iter_skill_files() -> List[str]:
+    """Return sorted SKILL.md paths across user dirs plus allowlisted builtins."""
+    paths: List[str] = []
+    for base in SKILL_DIRS:
+        if not os.path.isdir(base):
+            continue
+        paths.extend(sorted(glob.glob(os.path.join(base, "*", "SKILL.md"))))
+    if os.path.isdir(BUILTIN_SKILLS_DIR):
+        for dirname in sorted(BUILTIN_SKILL_ALLOWLIST):
+            md_path = os.path.join(BUILTIN_SKILLS_DIR, dirname, "SKILL.md")
+            if os.path.isfile(md_path):
+                paths.append(md_path)
+    return paths
 
 
 def _clean_prompt(prompt: str) -> str:
@@ -179,18 +208,16 @@ def _clean_prompt(prompt: str) -> str:
 def _stat_signature() -> str:
     """Fast stat-only signature over SKILL.md paths, mtimes, sizes, and router config."""
     sig_items: List[str] = []
-    for base in SKILL_DIRS:
-        if not os.path.isdir(base):
+    for md_path in _iter_skill_files():
+        try:
+            st = os.stat(md_path)
+            sig_items.append(f"{md_path}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
             continue
-        for md_path in sorted(glob.glob(os.path.join(base, "*", "SKILL.md"))):
-            try:
-                st = os.stat(md_path)
-                sig_items.append(f"{md_path}:{st.st_mtime_ns}:{st.st_size}")
-            except OSError:
-                continue
     raw = json.dumps(
         {
             "files": sig_items,
+            "builtin_allow": sorted(BUILTIN_SKILL_ALLOWLIST),
             "skip": sorted(SKIP_SKILLS),
             "confirm": sorted(CONFIRM_SKILLS),
             "playbooks": PLAYBOOKS,
@@ -205,28 +232,25 @@ def _discover_entries() -> Tuple[str, List[Dict[str, Any]]]:
     entries: List[Dict[str, Any]] = []
     seen_skills = set()
 
-    for base in SKILL_DIRS:
-        if not os.path.isdir(base):
+    for md_path in _iter_skill_files():
+        dir_name = os.path.basename(os.path.dirname(md_path))
+        name, desc, model_disabled = _parse_frontmatter(md_path)
+        skill_name = name or dir_name
+        if skill_name in seen_skills:
             continue
-        for md_path in sorted(glob.glob(os.path.join(base, "*", "SKILL.md"))):
-            dir_name = os.path.basename(os.path.dirname(md_path))
-            name, desc = _parse_frontmatter(md_path)
-            skill_name = name or dir_name
-            if skill_name in seen_skills:
-                continue
-            if dir_name in SKIP_SKILLS or skill_name in SKIP_SKILLS:
-                continue
-            if not desc or desc.upper().startswith("ONLY FOR "):
-                continue
+        if model_disabled or dir_name in SKIP_SKILLS or skill_name in SKIP_SKILLS:
+            continue
+        if not desc or desc.upper().startswith("ONLY FOR "):
+            continue
 
-            seen_skills.add(skill_name)
-            entries.append({
-                "name": skill_name,
-                "kind": "skill",
-                "mode": "confirm" if skill_name in CONFIRM_SKILLS else "auto",
-                "description": desc[:600],
-                "path": md_path,
-            })
+        seen_skills.add(skill_name)
+        entries.append({
+            "name": skill_name,
+            "kind": "skill",
+            "mode": "confirm" if skill_name in CONFIRM_SKILLS else "auto",
+            "description": desc[:600],
+            "path": md_path,
+        })
 
     for pb in PLAYBOOKS:
         entries.append({
@@ -357,7 +381,7 @@ class SkillRouter:
     ) -> Dict[str, Any]:
         """Return matching auto skills and confirm-first playbooks for a prompt."""
         clean = _clean_prompt(prompt)
-        if len(clean) < 12:
+        if len(clean) < 12 or len(clean.split()) < 4:
             return {"auto": [], "confirm": [], "directive": ""}
 
         if not self._ensure_index() or self._matrix is None:

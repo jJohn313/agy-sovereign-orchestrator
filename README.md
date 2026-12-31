@@ -66,12 +66,12 @@ flowchart TD
 - **Per-session telemetry:** tracks hit/bust counts in SQLite (`prefix_cache_sessions`) keyed by `AGY_SESSION_ID`, `AGY_CONVERSATION_ID`, or `cwd`.
 
 ### 3. Semantic Skill & Playbook Router (`skill_router.py`)
-- Scans `SKILL.md` frontmatter across `~/.gemini/skills`, `~/.gemini/config/plugins/ponytail/skills`, and builtin skills (deduplicated).
+- Scans `SKILL.md` frontmatter across `~/.gemini/skills`, `~/.gemini/config/plugins/ponytail/skills`, and an explicit allowlist of user-facing builtin skills (`agy-customizations`, `antigravity_guide`, `conversations`, `run-workflow`). Honors `disable-model-invocation: true` and `SKIP_SKILLS` (including deprecated `argon`).
 - Caches normalized FastEmbed vectors at `~/.cache/agy/skill_router_cache.json` with a 10s stat-only TTL and content-hash signature; writes atomically via `NamedTemporaryFile` + `os.replace`.
-- Strips `~/...` and absolute paths before embedding; runs DeBERTa NLI scoring for confirm-first multi-agent playbooks while keeping confirm-first skills (e.g. `argon`) surfaced.
+- Strips `~/...` and absolute paths before embedding; skips short (`< 4` words) follow-ups; runs DeBERTa NLI scoring for confirm-first multi-agent playbooks.
 
 ### 4. Hybrid Retrieval, AST Indexing & Repo Intel (`retrieval.py`, `code_indexer.py`, `repo_intel_client.py`, `ephemeral_scout.py`)
-- **Hybrid search:** combines dense `sqlite-vec` cosine search with stopword-filtered FTS5 BM25 via Reciprocal Rank Fusion (RRF), rank-decayed pure-lexical scoring, batched embedding fetches, and cosine MMR deduplication (`>= 0.80`).
+- **Hybrid search:** combines dense `sqlite-vec` cosine search with stopword-filtered FTS5 BM25 via Reciprocal Rank Fusion (RRF), repo-scoped filtering via `code_repos` (returns `[]` instead of leaking unrelated repos when a target repo is unindexed), rank-decayed pure-lexical scoring, batched embedding fetches, and cosine MMR deduplication (`>= 0.80`).
 - **Atomic AST-aware indexing:** `IncrementalGitIndexer` uses `git ls-files -z` and `git diff --name-status -z`, skips >1 MiB/binary files, guards against concurrent runs with per-repo locks, aborts instead of inserting zero vectors when the embedder is unavailable, and commits `DELETE` + `INSERT` + `last_indexed_commit` in one SQLite transaction.
 - **Repo intelligence & dirty-tree bypass:** fetches pre-computed skeletons from Moonveil (`http://192.168.178.67:8083/data/repo_intel`) with atomic cache writes and 60s negative backoff; uses `git status --porcelain=v1 -uall -z` so locally modified files (including in subdirectories) fall back to local Python/Rust/TS/JS/Go AST extraction.
 - **Localization scout:** `EphemeralScout` uses identifier-aware tokenizing, bounded `os.walk`, single-instance lock (`~/.cache/agy/qwen_scout.lock`), model availability check via `/api/tags`, and immediate VRAM purge.
@@ -86,7 +86,6 @@ flowchart TD
 - **Strict shell dispatch:** `orchestrator._default_tool_executor` executes shell commands strictly for explicit shell tool names (`run_command`, `bash`, `terminal`, `terminal_action`).
 - **Log sanitizer:** strips CSI private and OSC ANSI sequences, avoids collapsing JSON or error lines, and preserves traceback/error context windows without negative fold counts.
 - **MCP installer:** validates `@modelcontextprotocol/[a-z0-9-]+` strictly, kills timed-out handshake process groups, requires a valid JSON-RPC `result` object, and writes `mcps.json` atomically under `flock`.
-- **Argon CLI (`invoke_argon.py`):** sends API key via `x-goog-api-key` header (never in URL), supports `ARGON_MODEL`, guards empty `candidates`, and filters `thought: true` blocks.
 
 ### 7. Zero-Persistence, Headless & Away Mode
 - Prompts containing `mem0_bypass`, `zero_persistence`, or `do not log this session` suppress both Mem0 retrieval and post-turn durable memory commits.
@@ -128,7 +127,6 @@ flowchart TD
 | `meta_tools.py` | Capability catalog, `enable_capability` dispatcher, sorted system anchors |
 | `mcp_installer.py` | Strict package allowlist, JSON-RPC handshake, flocked atomic `mcps.json` writer |
 | `jev_client.py` | Optional TypeSafe Jev client using stdlib `urllib.request` |
-| `invoke_argon.py` | Gemini Argon CLI gateway (`x-goog-api-key`, thought-safe extraction) |
 | `agy_manager.py` | Workspace-scoped curses session selector fallback |
 
 ---
@@ -153,7 +151,7 @@ cd agy-sovereign-orchestrator
 
 ## Verification & Test Suite
 
-All **91 tests** across 15 suites run isolated (no live daemon, Mem0, `thejevai.com`, Moonveil SSH, or HuggingFace downloads required):
+All **92 tests** across 15 suites run isolated (no live daemon, Mem0, `thejevai.com`, Moonveil SSH, or HuggingFace downloads required):
 
 ```bash
 ~/.config/agy/orchestrator/.venv/bin/python3 -m unittest discover -s tests/ -v
@@ -170,10 +168,6 @@ Suites: `test_agy_handover.py`, `test_audit_regressions.py`, `test_bash_guard.py
 # Optional TypeSafe Jev API key (defaults to local DeBERTa daemon)
 TYPESAFE_API_KEY=""
 # TYPESAFE_API_URL="https://thejevai.com/v1/systemone"
-
-# Gemini API key & model (invoke_argon.py)
-# GEMINI_API_KEY=""
-# ARGON_MODEL="gemini-4-argon"
 
 # Primary System-1 Backend: Ornith-1.5-9B on Moonveil (fallback: local DeBERTa)
 # ORCH_PRIMARY_BACKEND="ornith"

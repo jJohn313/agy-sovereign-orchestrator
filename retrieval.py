@@ -17,7 +17,7 @@ import subprocess
 import threading
 import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Set, Tuple
 import numpy as np
 
 logger = logging.getLogger("agy.retrieval")
@@ -27,6 +27,12 @@ from repo_intel_client import RepoIntelClient
 
 DEFAULT_SIMILARITY_THRESHOLD = 0.75
 WORKSPACES_DB_PATH = os.path.expanduser("~/.cache/workspaces_vec.db")
+REPO_ROOT_DIRS = tuple(
+    os.path.expanduser(p) for p in ("~/1_Projects", "~/Repositories", "~/Projects")
+)
+_REPO_PATH_MENTION_RE = re.compile(
+    r"(?:1_Projects|Repositories|Projects)/([A-Za-z0-9._-]+)"
+)
 EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 MAX_SMART_READ_BYTES = 2 * 1024 * 1024
 _FTS5_STOPWORDS = frozenset({
@@ -276,6 +282,47 @@ def read_file_content_smart(file_path: str, target_symbol: Optional[str] = None,
         return f"# Error reading {file_path}: {err}"
 
 
+def _detect_mentioned_repos(query: str, indexed_names: Set[str]) -> List[str]:
+    """Detect repository names explicitly referenced by path or distinctive name in query."""
+    if not query:
+        return []
+    found: List[str] = []
+    seen_lower: Set[str] = set()
+
+    def _add(name: str) -> None:
+        key = name.lower()
+        if key and key not in seen_lower:
+            seen_lower.add(key)
+            found.append(name)
+
+    for m in _REPO_PATH_MENTION_RE.finditer(query):
+        _add(m.group(1))
+
+    known_names: Set[str] = set(indexed_names)
+    for root in REPO_ROOT_DIRS:
+        if not os.path.isdir(root):
+            continue
+        try:
+            for entry in os.scandir(root):
+                if entry.is_dir() and not entry.name.startswith("."):
+                    known_names.add(entry.name)
+        except OSError:
+            continue
+
+    q_lower = query.lower()
+    for name in sorted(known_names, key=len, reverse=True):
+        # Avoid false matches on generic short words like "cli" or "shell" unless path-qualified
+        if "-" not in name and "_" not in name and len(name) < 8:
+            continue
+        n_lower = name.lower()
+        if n_lower in seen_lower or n_lower not in q_lower:
+            continue
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(n_lower)}(?![a-z0-9_-])", q_lower):
+            _add(name)
+
+    return found
+
+
 def sanitize_fts5_query(query: str) -> str:
     """Sanitize raw prompt text into safe, stopword-filtered FTS5 query terms."""
     terms = re.findall(r"[a-zA-Z0-9_\.]+", query)
@@ -314,10 +361,81 @@ class CodebaseRetriever:
             logger.error("Failed connecting to codebase vector DB: %s", e)
             return None
 
-    def search(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    def _resolve_repo_scope(
+        self,
+        conn: sqlite3.Connection,
+        query: str,
+        cwd: Optional[str] = None,
+        active_repo: Optional[str] = None,
+    ) -> Tuple[bool, List[int]]:
+        """
+        Determine whether search should be restricted to specific code_repos IDs.
+        Returns (is_scoped, repo_ids). When is_scoped=True and repo_ids=[], the
+        caller must return [] rather than leaking unrelated repositories.
+        """
+        try:
+            repo_rows = conn.execute(
+                "SELECT id, repo_name, repo_path FROM code_repos;"
+            ).fetchall()
+        except sqlite3.Error:
+            return False, []
+
+        indexed_names = {r[1] for r in repo_rows if r[1]}
+
+        def _pick_ids(target_name: str, exact_path: Optional[str] = None) -> List[int]:
+            if exact_path:
+                norm_target = os.path.normpath(exact_path)
+                exact = [rid for rid, _, rpath in repo_rows if rpath and os.path.normpath(rpath) == norm_target]
+                if exact:
+                    return exact
+            name_lower = target_name.lower()
+            matches = [(rid, rpath) for rid, rname, rpath in repo_rows if rname and rname.lower() == name_lower]
+            if not matches:
+                return []
+            existing = [rid for rid, rpath in matches if rpath and os.path.isdir(rpath)]
+            return existing if existing else [rid for rid, _ in matches]
+
+        # 1. Explicit repo mention(s) in prompt take highest priority
+        mentioned = _detect_mentioned_repos(query, indexed_names)
+        if mentioned:
+            ids: List[int] = []
+            for name in mentioned:
+                for rid in _pick_ids(name):
+                    if rid not in ids:
+                        ids.append(rid)
+            return True, ids
+
+        # 2. Explicit active_repo parameter
+        if active_repo:
+            if os.path.isabs(active_repo):
+                return True, _pick_ids(os.path.basename(os.path.normpath(active_repo)), exact_path=active_repo)
+            return True, _pick_ids(active_repo)
+
+        # 3. Active git repo derived from cwd (skip $HOME itself)
+        if cwd:
+            try:
+                cwd_resolved = Path(cwd).resolve()
+                home_resolved = Path.home().resolve()
+                if cwd_resolved != home_resolved:
+                    repo_root = RepoIntelClient._get_repo_root(str(cwd_resolved))
+                    if repo_root is not None and repo_root != home_resolved:
+                        return True, _pick_ids(repo_root.name, exact_path=str(repo_root))
+            except Exception:
+                pass
+
+        return False, []
+
+    def search(
+        self,
+        query: str,
+        limit: int = 5,
+        cwd: Optional[str] = None,
+        active_repo: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """
         Query hybrid code index using sqlite-vec + FTS5 BM25 with RRF.
-        Returns candidates with precomputed embeddings for downstream MMR.
+        Scopes results to prompt-mentioned repos or active cwd git repo;
+        returns [] instead of leaking unrelated repos when a target repo is unindexed.
         """
         conn = self._get_connection()
         if conn is None:
@@ -331,19 +449,38 @@ class CodebaseRetriever:
             ).fetchone()
             has_code_chunks = bool(table_check)
 
+            is_scoped, repo_ids = (
+                self._resolve_repo_scope(conn, query, cwd=cwd, active_repo=active_repo)
+                if has_code_chunks
+                else (bool(active_repo), [])
+            )
+            if is_scoped and not repo_ids:
+                conn.close()
+                return []
+
             results: List[Dict[str, Any]] = []
             query_bytes = None
+            query_vec = None
             if embedder is not None:
                 import sqlite_vec
                 embs = list(embedder.embed([query]))
                 if embs:
-                    query_bytes = sqlite_vec.serialize_float32(embs[0].tolist())
+                    query_vec = np.asarray(embs[0], dtype=np.float32)
+                    query_bytes = sqlite_vec.serialize_float32(query_vec.tolist())
 
             if has_code_chunks:
-                results = self._search_hybrid_chunks(conn, query, embedder, limit, query_bytes=query_bytes)
+                results = self._search_hybrid_chunks(
+                    conn,
+                    query,
+                    embedder,
+                    limit,
+                    query_bytes=query_bytes,
+                    query_vec=query_vec,
+                    repo_ids=repo_ids if is_scoped else None,
+                )
 
-            # If no code chunks found, fall back to workspaces summary index
-            if not results:
+            # Only fall back to global workspaces summary index when unscoped
+            if not results and not is_scoped:
                 results = self._search_workspaces(conn, query, embedder, limit, query_bytes=query_bytes)
 
             conn.close()
@@ -364,6 +501,8 @@ class CodebaseRetriever:
         embedder: Any,
         limit: int,
         query_bytes: Optional[bytes] = None,
+        query_vec: Optional[np.ndarray] = None,
+        repo_ids: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
         """Execute dense vec_code_chunks + sparse code_fts and merge via RRF."""
         import sqlite_vec
@@ -375,36 +514,85 @@ class CodebaseRetriever:
         if query_bytes is None and embedder is not None:
             embeddings = list(embedder.embed([query]))
             if embeddings:
-                query_bytes = sqlite_vec.serialize_float32(embeddings[0].tolist())
+                query_vec = np.asarray(embeddings[0], dtype=np.float32)
+                query_bytes = sqlite_vec.serialize_float32(query_vec.tolist())
 
         if query_bytes is not None:
-            query_sql = """
-                SELECT c.id, c.file_path, c.symbol_breadcrumb, c.symbol_type,
-                       c.start_line, c.end_line, c.content, v.distance, v.embedding
-                FROM vec_code_chunks v
-                JOIN code_chunks c ON c.id = v.chunk_id
-                WHERE v.embedding MATCH ? AND k = ?
-                ORDER BY v.distance ASC
-            """
             try:
-                rows = conn.execute(query_sql, (query_bytes, limit * 4)).fetchall()
-                for rank_idx, (cid, path, breadcrumb, stype, start_l, end_l, content, dist, emb_blob) in enumerate(rows, 1):
-                    if dist is None or not math.isfinite(dist):
-                        continue
-                    sim = max(0.0, 1.0 - dist)
-                    emb = np.frombuffer(emb_blob, dtype=np.float32).tolist() if emb_blob else None
-                    dense_candidates[cid] = {
-                        "id": cid,
-                        "path": path,
-                        "name": breadcrumb,
-                        "summary": content,
-                        "symbol_type": stype,
-                        "start_line": start_l,
-                        "end_line": end_l,
-                        "dense_sim": sim,
-                        "embedding": emb,
-                    }
-                    dense_ranks[cid] = rank_idx
+                if repo_ids:
+                    # sqlite-vec 0.1.9 applies k globally before JOIN/WHERE filters,
+                    # so score only the scoped repo's embeddings directly via NumPy.
+                    placeholders = ",".join("?" for _ in repo_ids)
+                    scoped_sql = f"""
+                        SELECT c.id, c.file_path, c.symbol_breadcrumb, c.symbol_type,
+                               c.start_line, c.end_line, c.content, v.embedding, r.repo_name
+                        FROM code_chunks c
+                        JOIN vec_code_chunks v ON v.chunk_id = c.id
+                        JOIN code_repos r ON r.id = c.repo_id
+                        WHERE c.repo_id IN ({placeholders})
+                    """
+                    rows = conn.execute(scoped_sql, repo_ids).fetchall()
+                    q_vec = query_vec if query_vec is not None else np.frombuffer(query_bytes, dtype=np.float32)
+                    q_norm = float(np.linalg.norm(q_vec))
+                    if q_norm > 0 and rows:
+                        q_unit = q_vec / q_norm
+                        scored = []
+                        for row in rows:
+                            emb_blob = row[7]
+                            if not emb_blob:
+                                continue
+                            vec = np.frombuffer(emb_blob, dtype=np.float32)
+                            v_norm = float(np.linalg.norm(vec))
+                            if v_norm == 0 or vec.shape != q_unit.shape:
+                                continue
+                            sim = max(0.0, float(np.dot(vec, q_unit) / v_norm))
+                            if math.isfinite(sim):
+                                scored.append((sim, row, vec.tolist()))
+                        scored.sort(key=lambda x: x[0], reverse=True)
+                        for rank_idx, (sim, row, emb_list) in enumerate(scored[: limit * 4], 1):
+                            cid, path, breadcrumb, stype, start_l, end_l, content, _blob, rname = row
+                            dense_candidates[cid] = {
+                                "id": cid,
+                                "path": path,
+                                "repo_name": rname,
+                                "name": breadcrumb,
+                                "summary": content,
+                                "symbol_type": stype,
+                                "start_line": start_l,
+                                "end_line": end_l,
+                                "dense_sim": sim,
+                                "embedding": emb_list,
+                            }
+                            dense_ranks[cid] = rank_idx
+                else:
+                    query_sql = """
+                        SELECT c.id, c.file_path, c.symbol_breadcrumb, c.symbol_type,
+                               c.start_line, c.end_line, c.content, v.distance, v.embedding, r.repo_name
+                        FROM vec_code_chunks v
+                        JOIN code_chunks c ON c.id = v.chunk_id
+                        JOIN code_repos r ON r.id = c.repo_id
+                        WHERE v.embedding MATCH ? AND k = ?
+                        ORDER BY v.distance ASC
+                    """
+                    rows = conn.execute(query_sql, (query_bytes, limit * 4)).fetchall()
+                    for rank_idx, (cid, path, breadcrumb, stype, start_l, end_l, content, dist, emb_blob, rname) in enumerate(rows, 1):
+                        if dist is None or not math.isfinite(dist):
+                            continue
+                        sim = max(0.0, 1.0 - dist)
+                        emb = np.frombuffer(emb_blob, dtype=np.float32).tolist() if emb_blob else None
+                        dense_candidates[cid] = {
+                            "id": cid,
+                            "path": path,
+                            "repo_name": rname,
+                            "name": breadcrumb,
+                            "summary": content,
+                            "symbol_type": stype,
+                            "start_line": start_l,
+                            "end_line": end_l,
+                            "dense_sim": sim,
+                            "embedding": emb,
+                        }
+                        dense_ranks[cid] = rank_idx
             except Exception as e:
                 logger.debug("Dense chunk query error: %s", e)
 
@@ -414,21 +602,38 @@ class CodebaseRetriever:
         fts_query = sanitize_fts5_query(query)
 
         if fts_query:
-            fts_sql = """
-                SELECT c.id, c.file_path, c.symbol_breadcrumb, c.symbol_type,
-                       c.start_line, c.end_line, c.content, bm25(code_fts) as score
-                FROM code_fts
-                JOIN code_chunks c ON c.id = code_fts.rowid
-                WHERE code_fts MATCH ?
-                ORDER BY score ASC
-                LIMIT ?
-            """
+            if repo_ids:
+                placeholders = ",".join("?" for _ in repo_ids)
+                fts_sql = f"""
+                    SELECT c.id, c.file_path, c.symbol_breadcrumb, c.symbol_type,
+                           c.start_line, c.end_line, c.content, bm25(code_fts) as score, r.repo_name
+                    FROM code_fts
+                    JOIN code_chunks c ON c.id = code_fts.rowid
+                    JOIN code_repos r ON r.id = c.repo_id
+                    WHERE code_fts MATCH ? AND c.repo_id IN ({placeholders})
+                    ORDER BY score ASC
+                    LIMIT ?
+                """
+                fts_params: Tuple[Any, ...] = (fts_query, *repo_ids, limit * 4)
+            else:
+                fts_sql = """
+                    SELECT c.id, c.file_path, c.symbol_breadcrumb, c.symbol_type,
+                           c.start_line, c.end_line, c.content, bm25(code_fts) as score, r.repo_name
+                    FROM code_fts
+                    JOIN code_chunks c ON c.id = code_fts.rowid
+                    JOIN code_repos r ON r.id = c.repo_id
+                    WHERE code_fts MATCH ?
+                    ORDER BY score ASC
+                    LIMIT ?
+                """
+                fts_params = (fts_query, limit * 4)
             try:
-                rows = conn.execute(fts_sql, (fts_query, limit * 4)).fetchall()
-                for rank_idx, (cid, path, breadcrumb, stype, start_l, end_l, content, bm_score) in enumerate(rows, 1):
+                rows = conn.execute(fts_sql, fts_params).fetchall()
+                for rank_idx, (cid, path, breadcrumb, stype, start_l, end_l, content, bm_score, rname) in enumerate(rows, 1):
                     sparse_candidates[cid] = {
                         "id": cid,
                         "path": path,
+                        "repo_name": rname,
                         "name": breadcrumb,
                         "summary": content,
                         "symbol_type": stype,
@@ -651,10 +856,12 @@ class TargetedVectorRetriever:
         codebase_gate: float,
         mem0_gate: float,
         max_k: int = 4,
+        cwd: Optional[str] = None,
+        active_repo: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Phase 2: Targeted Vector Retrieval.
-        - If Codebase Gate > 0.5: Query Codebase index, filter >= threshold.
+        - If Codebase Gate > 0.5: Query Codebase index (repo-scoped when applicable), filter >= threshold.
         - If Mem0 Gate > 0.5: Query Mem0 vector DB, filter >= threshold.
         - Applies dynamic Top-K capping (max_k=4 default, 6-8 for frontier models) and Semantic Vector MMR deduplication.
         """
@@ -669,11 +876,17 @@ class TargetedVectorRetriever:
         if max_k <= 0:
             return context
 
+        effective_cwd = cwd or os.getcwd()
         fetch_limit = max(5, max_k * 2)
         candidates = []
 
         if codebase_gate > 0.5:
-            matches = self.codebase_retriever.search(user_prompt, limit=fetch_limit)
+            matches = self.codebase_retriever.search(
+                user_prompt,
+                limit=fetch_limit,
+                cwd=effective_cwd,
+                active_repo=active_repo,
+            )
             for m in matches:
                 candidates.append({
                     "source": "codebase",
@@ -703,10 +916,9 @@ class TargetedVectorRetriever:
             if codebase_gate > 0.5:
                 scout = EphemeralScout()
                 if scout.is_available():
-                    cwd = os.getcwd()
-                    authoritative_targets = scout.resolve_scope(user_prompt, cwd)
+                    authoritative_targets = scout.resolve_scope(user_prompt, effective_cwd)
                     if authoritative_targets:
-                        context["pre_resolved_scope"] = RepoIntelClient.format_pre_resolved_scope(authoritative_targets, cwd)
+                        context["pre_resolved_scope"] = RepoIntelClient.format_pre_resolved_scope(authoritative_targets, effective_cwd)
             return context
 
         # Preserve relative RRF order for codebase items when all share RRF; otherwise sort by similarity score
@@ -768,12 +980,18 @@ class TargetedVectorRetriever:
             if item["source"] == "codebase":
                 path = item["path"]
                 raw = item.get("raw", {})
+                repo_name = raw.get("repo_name")
+                display_path = (
+                    f"{repo_name}/{path}"
+                    if repo_name and not os.path.isabs(path) and not path.startswith(f"{repo_name}/")
+                    else path
+                )
                 start_line = raw.get("start_line")
                 end_line = raw.get("end_line")
                 if start_line is not None and end_line is not None:
-                    tag = f"[codebase:{path}:{start_line}-{end_line}]"
+                    tag = f"[codebase:{display_path}:{start_line}-{end_line}]"
                 else:
-                    tag = f"[codebase:{path}]"
+                    tag = f"[codebase:{display_path}]"
 
                 summary_snippet = item["text"].strip().split("\n")[0]
                 lines.append(f"- {tag} ({item['score']:.2f}) {summary_snippet}")
@@ -787,6 +1005,12 @@ class TargetedVectorRetriever:
         context["codebase_matches"] = [item["raw"] for item in accepted if item["source"] == "codebase"]
         context["mem0_matches"] = [item["raw"] for item in accepted if item["source"] == "mem0"]
         if codebase_gate > 0.5 and context["codebase_matches"]:
-            context["repo_intel_overview"] = RepoIntelClient.format_repo_overview(os.getcwd())
+            try:
+                cwd_resolved = Path(effective_cwd).resolve()
+                home_resolved = Path.home().resolve()
+                if cwd_resolved != home_resolved and RepoIntelClient._get_repo_root(str(cwd_resolved)) is not None:
+                    context["repo_intel_overview"] = RepoIntelClient.format_repo_overview(str(cwd_resolved))
+            except Exception:
+                pass
 
         return context

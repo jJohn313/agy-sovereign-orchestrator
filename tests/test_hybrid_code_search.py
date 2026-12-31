@@ -232,6 +232,76 @@ def helper_digest(data: str) -> str:
         total_vecs = cur.execute("SELECT count(*) FROM vec_code_chunks").fetchone()[0]
         self.assertEqual(total_chunks, total_vecs, "Mismatch between code_chunks and vec_code_chunks count!")
 
+    def test_repo_scoping_blocks_cross_repo_leakage_and_unindexed_repos(self):
+        """
+        Ensure repo-scoped queries never leak unrelated repos and return []
+        when a named or active git repo is not indexed.
+        """
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+
+        cur = self.conn.cursor()
+        alpha_dir = os.path.join(self.temp_dir.name, "alpha-service")
+        beta_dir = os.path.join(self.temp_dir.name, "beta-service")
+        unindexed_git = os.path.join(self.temp_dir.name, "unindexed-git-repo")
+        os.makedirs(alpha_dir, exist_ok=True)
+        os.makedirs(beta_dir, exist_ok=True)
+        os.makedirs(unindexed_git, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=unindexed_git, check=True, capture_output=True)
+
+        cur.execute(
+            "INSERT INTO code_repos (repo_path, repo_name, last_indexed_commit) VALUES (?, ?, ?)",
+            (alpha_dir, "alpha-service", "aaa"),
+        )
+        alpha_id = cur.lastrowid
+        cur.execute(
+            "INSERT INTO code_repos (repo_path, repo_name, last_indexed_commit) VALUES (?, ?, ?)",
+            (beta_dir, "beta-service", "bbb"),
+        )
+        beta_id = cur.lastrowid
+
+        cur.execute("""
+            INSERT INTO code_chunks (
+                repo_id, file_path, language, symbol_breadcrumb,
+                symbol_type, start_line, end_line, content, token_count, file_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (alpha_id, "app.py", "python", "app.py > run_alpha", "function", 1, 5, "def run_alpha(): pass", 5, "ha"))
+        cid_a = cur.lastrowid
+
+        cur.execute("""
+            INSERT INTO code_chunks (
+                repo_id, file_path, language, symbol_breadcrumb,
+                symbol_type, start_line, end_line, content, token_count, file_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (beta_id, "README.md", "markdown", "README.md", "module", 1, 5, "# caelestia-cli", 4, "hb"))
+        cid_b = cur.lastrowid
+
+        vec_q = np.array([1.0, 0.0] + [0.0] * 382, dtype=np.float32)
+        vec_a = np.array([0.85, 0.52] + [0.0] * 382, dtype=np.float32)
+        vec_b = np.array([1.0, 0.0] + [0.0] * 382, dtype=np.float32)  # Closer than alpha!
+
+        cur.execute("INSERT INTO vec_code_chunks (chunk_id, embedding) VALUES (?, ?)", (cid_a, sqlite_vec.serialize_float32(vec_a.tolist())))
+        cur.execute("INSERT INTO vec_code_chunks (chunk_id, embedding) VALUES (?, ?)", (cid_b, sqlite_vec.serialize_float32(vec_b.tolist())))
+        self.conn.commit()
+
+        fake_embedder = MagicMock()
+        fake_embedder.embed.return_value = [vec_q]
+
+        retriever = CodebaseRetriever(db_path=self.db_path, threshold=0.70)
+        with patch("retrieval.get_embedder", return_value=fake_embedder):
+            # 1. Explicit path mention of unindexed repo -> []
+            self.assertEqual(retriever.search("check 1_Projects/moonlight-voice audio bug", limit=5), [])
+            # 2. Prompt naming alpha-service -> returns ONLY alpha-service (not closer beta-service)
+            hits = retriever.search("how does alpha-service boot?", limit=5)
+            self.assertEqual([h["repo_name"] for h in hits], ["alpha-service"])
+            # 3. active_repo scoping works
+            hits_active = retriever.search("boot flow", limit=5, active_repo="alpha-service")
+            self.assertEqual([h["repo_name"] for h in hits_active], ["alpha-service"])
+            # 4. unindexed active_repo -> []
+            self.assertEqual(retriever.search("boot flow", limit=5, active_repo="missing-repo"), [])
+            # 5. cwd inside unindexed git repo -> []
+            self.assertEqual(retriever.search("boot flow", limit=5, cwd=unindexed_git), [])
+
 
 if __name__ == "__main__":
     unittest.main()

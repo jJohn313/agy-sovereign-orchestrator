@@ -341,6 +341,7 @@ def main():
                     user_prompt=user_prompt,
                     codebase_gate=cb_gate,
                     mem0_gate=mem_gate,
+                    cwd=cwd,
                 )
                 formatted = ret_ctx.get("formatted_context", "")
                 pre_scope = ret_ctx.get("pre_resolved_scope", "")

@@ -645,7 +645,7 @@ class AgyOrchestrator:
 
         target_model = (os.environ.get("AGY_MODEL") or "").lower()
         is_frontier = (
-            any(m in target_model for m in ("neon", "hydrogen", "argon", "pro"))
+            any(m in target_model for m in ("neon", "hydrogen", "pro"))
             or os.environ.get("AGY_MODEL_TIER") == "frontier"
         )
         effective_max_k = max_k if max_k is not None else (6 if is_frontier else 4)
@@ -660,6 +660,7 @@ class AgyOrchestrator:
             codebase_gate=codebase_gate,
             mem0_gate=mem0_gate,
             max_k=effective_max_k,
+            cwd=cwd,
         )
 
         # Phase 3: KV-Cache-Safe Append-Only Session Tool Scoping

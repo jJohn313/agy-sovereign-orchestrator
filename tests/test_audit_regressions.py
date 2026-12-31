@@ -19,7 +19,6 @@ from ornith_client import OrnithClient
 from exec_tool import ExecTool
 from hook_post_invocation import inspect_recent_transcript
 import hook_pre_invocation
-import invoke_argon
 from mcp_installer import AutonomousMcpInstaller
 from orchestrator import AgentResponse, AgyOrchestrator, PromptPrefixStabilizer, ToolCall
 from repo_intel_client import RepoIntelClient
@@ -150,10 +149,10 @@ class TestAuditRegressions(unittest.TestCase):
 
         d = skill_router.SkillRouter.format_directive(
             [{"name": "ponytail-audit", "score": 0.7}],
-            [{"name": "argon", "kind": "skill", "mode": "confirm", "score": 0.8}],
+            [{"name": "deep-review", "kind": "skill", "mode": "confirm", "score": 0.8}],
         )
         self.assertIn("SKILL.md", d)
-        self.assertIn("argon", d)
+        self.assertIn("deep-review", d)
 
     def test_mcp_installer_strict_pkg_and_handshake(self):
         inst = AutonomousMcpInstaller(config_path="/tmp/nonexistent_mcps_test.json")
@@ -162,13 +161,6 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertIsNotNone(inst.verify_package("@modelcontextprotocol/server-github"))
         # Empty stdout exit 0 must NOT pass handshake
         self.assertFalse(inst.preflight_handshake(sys.executable, ["-c", "pass"], timeout_sec=2.0))
-
-    def test_invoke_argon_filters_thought_blocks(self):
-        fake_resp = {
-            "candidates": [{"content": {"parts": [{"thought": True, "text": "INTERNAL"}, {"text": "VISIBLE"}]}}],
-            "usageMetadata": {},
-        }
-        self.assertEqual(invoke_argon.extract_model_text(fake_resp["candidates"][0]), "VISIBLE")
 
     def test_daemon_large_framed_payload_and_socket_perms(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -335,6 +327,39 @@ class TestAuditRegressions(unittest.TestCase):
         fb = daemon.handle_request({"action": "gate_pre_turn", "user_prompt": "git status"})
         self.assertEqual(fb["backend"], "deberta")
         daemon.engine.active_session.assert_called_once()
+
+    def test_skill_router_builtin_allowlist_and_thresholds(self):
+        import numpy as np
+
+        files = skill_router._iter_skill_files()
+        joined = "\n".join(files)
+        self.assertNotIn("permissioned-github", joined)
+        self.assertNotIn("migrate-agent-settings", joined)
+        self.assertIn("argon", skill_router.SKIP_SKILLS)
+        self.assertGreaterEqual(skill_router.DEFAULT_SKILL_THRESHOLD, 0.70)
+
+        _sig, entries = skill_router._discover_entries()
+        self.assertNotIn("argon", {e["name"] for e in entries})
+
+        router = skill_router.SkillRouter()
+        router._entries = [
+            {"name": "ponytail-audit", "kind": "skill", "mode": "auto", "description": "audit"},
+        ]
+        router._matrix = np.asarray([[1.0, 0.0]], dtype=np.float32)
+        router._last_stat_check = float("inf")
+
+        fake_emb = MagicMock()
+        fake_emb.embed.return_value = [np.asarray([1.0, 0.0], dtype=np.float32)]
+
+        with patch.object(router, "_ensure_index", return_value=True), \
+             patch("retrieval.get_embedder", return_value=fake_emb):
+            # Short follow-up suppressed
+            self.assertEqual(router.match("Yes go ahead")["auto"], [])
+            # Long enough match still works
+            self.assertEqual(
+                [h["name"] for h in router.match("Run a ponytail audit across this repo")["auto"]],
+                ["ponytail-audit"],
+            )
 
 
 if __name__ == "__main__":
