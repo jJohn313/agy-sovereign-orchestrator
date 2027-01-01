@@ -79,6 +79,8 @@ EOF
 chmod +x "${BIN_DIR}/agy"
 chmod +x "${DEST_DIR}/agy_handover.py"
 ln -sf "${DEST_DIR}/agy_handover.py" "${BIN_DIR}/agy-handover"
+chmod +x "${DEST_DIR}/nanogpt_client.py"
+ln -sf "${DEST_DIR}/nanogpt_client.py" "${BIN_DIR}/nanogpt-sub"
 
 # 5. Install Global Antigravity Lifecycle Hooks (merge non-destructively)
 echo "[5/7] Installing global Antigravity lifecycle hooks..."
