@@ -22,6 +22,7 @@ from typing import Dict, Any, Optional, List, Set
 
 from local_decision_engine import LocalDecisionEngine
 from ornith_client import OrnithClient
+from telemetry import emit as _atlas_emit
 
 logger = logging.getLogger("agy.daemon")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [DAEMON] %(message)s")
@@ -209,6 +210,8 @@ class OrchestratorDaemon:
         elif action == "pre_turn":
             prompt = req.get("user_prompt", "")
             cwd = req.get("cwd", "")
+            trace_id = str(req.get("trace_id") or "")
+            conv_id = str(req.get("conv_id") or "")
             include_fixes = req.get("include_fixes", True)
             fix_threshold = req.get("fix_threshold", 0.80)
 
@@ -233,10 +236,19 @@ class OrchestratorDaemon:
             except Exception:
                 pass
 
+            ornith_model = getattr(self.ornith, "model", "ornith-1.5-9b") if self.ornith else ""
+            _atlas_emit("ornith", "working", trace_id=trace_id, conv_id=conv_id,
+                        parent="pre_hook", model=ornith_model, label="Gate + Playbook", snippet=prompt)
+            t_orn = time.monotonic()
             ornith_res = self.ornith.pre_turn(prompt, cwd, playbook_names=pb_names) if self.ornith else None
             if ornith_res is not None:
                 scores_dict, matched_pb = ornith_res
                 backend = "ornith"
+                orn_ms = getattr(self.ornith, "last_latency_ms", 0) or int((time.monotonic() - t_orn) * 1000)
+                active_gates = [k.replace("needs_", "") for k, v in scores_dict.items() if v > 0.5]
+                _atlas_emit("ornith", "done", trace_id=trace_id, conv_id=conv_id,
+                            parent="pre_hook", model=ornith_model, label="Gate + Playbook",
+                            snippet=prompt, meta={"elapsed_ms": orn_ms, "gates": active_gates, "playbook": matched_pb, "url": getattr(self.ornith, "url", "")})
                 if self._skill_router is not None:
                     try:
                         def _ornith_pb_scorer(_s: str, _hyps: List[str]) -> List[float]:
@@ -247,6 +259,14 @@ class OrchestratorDaemon:
                     except Exception as e:
                         logger.error("Daemon pre_turn skill routing failed: %s", e)
             else:
+                orn_err = getattr(self.ornith, "last_error", "unavailable") if self.ornith else "disabled"
+                _atlas_emit("ornith", "error", trace_id=trace_id, conv_id=conv_id,
+                            parent="pre_hook", model=ornith_model, label="Gate + Playbook",
+                            snippet=f"Fallback -> DeBERTa ({orn_err})",
+                            meta={"error": orn_err, "url": getattr(self.ornith, "url", "") if self.ornith else ""})
+                _atlas_emit("deberta", "working", trace_id=trace_id, conv_id=conv_id,
+                            parent="pre_hook", model="deberta-v3-large", label="Fallback Gate", snippet=prompt)
+                t_deb = time.monotonic()
                 # Fallback: local DeBERTa-v3-large (single VRAM load/unload cycle)
                 state = f'The user asked: "{prompt}"' if prompt else f"WORKING_DIR: {cwd}"
                 gate_props = [
@@ -274,6 +294,10 @@ class OrchestratorDaemon:
                             skill_meta = {"auto": sr.get("auto", []), "confirm": sr.get("confirm", [])}
                         except Exception as e:
                             logger.error("Daemon pre_turn skill routing failed: %s", e)
+                active_gates = [k.replace("needs_", "") for k, v in (scores_dict or {}).items() if v > 0.5]
+                _atlas_emit("deberta", "done", trace_id=trace_id, conv_id=conv_id,
+                            parent="pre_hook", model="deberta-v3-large", label="Fallback Gate",
+                            snippet=prompt, meta={"elapsed_ms": int((time.monotonic() - t_deb) * 1000), "gates": active_gates})
 
             fix_directive = ""
             if include_fixes and prompt:
@@ -284,6 +308,12 @@ class OrchestratorDaemon:
                     fix_directive = fl.format_directive(matches) if matches else ""
                 except Exception as e:
                     logger.error("Daemon pre_turn query_fixes failed: %s", e)
+
+            _atlas_emit("skill_router", "done", trace_id=trace_id, conv_id=conv_id,
+                        parent=backend, model=backend, label="Skill Router",
+                        snippet=", ".join((skill_meta.get("auto") or []) + (skill_meta.get("confirm") or [])) or "no match",
+                        meta={"skills": (skill_meta.get("auto") or []) + (skill_meta.get("confirm") or []),
+                              "fix_matched": bool(fix_directive)})
 
             return {
                 "status": "ok",
@@ -297,8 +327,15 @@ class OrchestratorDaemon:
         elif action == "filter_post_turn":
             prompt = req.get("user_prompt", "")
             summary = req.get("summary", "")
+            conv_id = str(req.get("conv_id") or "")
+            _atlas_emit("mem_filter", "working", conv_id=conv_id, parent="post_hook",
+                        label="Durability Filter", snippet=prompt)
             o_score = self.ornith.filter_post_turn(prompt, summary) if self.ornith else None
             if o_score is not None:
+                _atlas_emit("mem_filter", "done", conv_id=conv_id, parent="post_hook",
+                            model=getattr(self.ornith, "model", "ornith-1.5-9b"),
+                            label="Durability Filter", snippet=prompt,
+                            meta={"backend": "ornith", "score": round(o_score, 4)})
                 return {"is_durable_knowledge": round(o_score, 4), "backend": "ornith"}
 
             state = f'Exchange: User asked "{prompt}" and system responded: "{summary}"'
@@ -307,6 +344,9 @@ class OrchestratorDaemon:
                     state,
                     "This exchange establishes a permanent user preference, key architectural invariant, or durable rule."
                 )
+            _atlas_emit("mem_filter", "done", conv_id=conv_id, parent="post_hook",
+                        model="deberta-v3-large", label="Durability Filter", snippet=prompt,
+                        meta={"backend": "deberta", "score": round(durable, 4)})
             return {"is_durable_knowledge": round(durable, 4), "backend": "deberta"}
 
         elif action == "compare_memory":
@@ -658,6 +698,8 @@ class DaemonClient:
         cwd: str,
         include_fixes: bool = True,
         fix_threshold: float = 0.80,
+        trace_id: str = "",
+        conv_id: str = "",
     ) -> Optional[Dict[str, Any]]:
         """Execute gating + skill routing (+ optional fix lookup) in one daemon VRAM session."""
         return self.send_request({
@@ -666,6 +708,8 @@ class DaemonClient:
             "cwd": cwd,
             "include_fixes": include_fixes,
             "fix_threshold": fix_threshold,
+            "trace_id": trace_id,
+            "conv_id": conv_id,
         })
 
     def query_fixes(self, query: str, domain: Optional[str] = None, threshold: float = 0.80) -> str:

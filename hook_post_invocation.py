@@ -82,18 +82,40 @@ def main():
         else os.getcwd()
     )
 
+    conv_id = str(payload.get("conversationId") or "")
+    try:
+        from telemetry import emit as _atlas_emit
+    except Exception:
+        def _atlas_emit(*_a, **_kw):
+            pass
+
+    if conv_id:
+        _atlas_emit(f"agy:{conv_id}", "done", conv_id=conv_id, label=os.path.basename(cwd) or "AGY", meta={"cwd": cwd, "transcript": transcript_path})
+    _atlas_emit("post_hook", "working", conv_id=conv_id, parent=f"agy:{conv_id}" if conv_id else "", label="Post-Turn Hook", meta={"cwd": cwd})
+
+    kv_rec = None
     try:
         # Record real provider KV-cache hit/miss/drop telemetry from transcript.jsonl
         from post_turn_hook import record_real_kv_telemetry
-        record_real_kv_telemetry(
+        kv_rec = record_real_kv_telemetry(
             transcript_path=transcript_path,
             conversation_id=payload.get("conversationId"),
         )
+        if kv_rec:
+            inp = int(kv_rec.get("input_tokens") or 0)
+            cr = int(kv_rec.get("cache_read_tokens") or 0)
+            tot = inp + cr
+            _atlas_emit("kv_guard", "done", conv_id=conv_id, parent="post_hook", label="KV Guard",
+                        snippet=f"{kv_rec.get('event','?')} ({kv_rec.get('cause','')})",
+                        meta={"tokens_in": inp, "kv_cache_read": cr,
+                              "kv_hit_rate": round(cr / tot, 3) if tot > 0 else 0.0,
+                              "event": kv_rec.get("event", ""), "cause": kv_rec.get("cause", "")})
     except Exception:
         pass
 
     user_prompt, actions = inspect_recent_transcript(transcript_path)
     if not user_prompt:
+        _atlas_emit("post_hook", "done", conv_id=conv_id, parent=f"agy:{conv_id}" if conv_id else "", label="Post-Turn Hook")
         print("{}")
         return
 
@@ -101,6 +123,7 @@ def main():
     try:
         # Enforce zero-persistence / Mem0 bypass pragma
         if is_mem0_bypass(user_prompt):
+            _atlas_emit("post_hook", "done", conv_id=conv_id, parent=f"agy:{conv_id}" if conv_id else "", label="Post-Turn Hook", snippet="mem0 bypass")
             print("{}")
             return
 
@@ -112,6 +135,7 @@ def main():
                 "action": "filter_post_turn",
                 "user_prompt": user_prompt,
                 "summary": f"Executed actions: {', '.join(actions) if actions else 'Discussion'}",
+                "conv_id": conv_id,
             })
             if resp and float(resp.get("is_durable_knowledge", 0.0)) > 0.85:
                 from post_turn_hook import PostTurnHook
@@ -129,6 +153,7 @@ def main():
     except Exception:
         pass
 
+    _atlas_emit("post_hook", "done", conv_id=conv_id, parent=f"agy:{conv_id}" if conv_id else "", label="Post-Turn Hook", snippet=", ".join(actions[:4]) or "completed", meta={"actions": actions[:8]})
     print("{}")
 
 

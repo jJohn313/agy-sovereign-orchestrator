@@ -100,6 +100,8 @@ class OrnithClient:
         self.timeout = timeout
         self._disabled_until: float = 0.0
         self._cached_key: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.last_latency_ms: int = 0
 
     @property
     def enabled(self) -> bool:
@@ -122,8 +124,16 @@ class OrnithClient:
         return self._cached_key
 
     def _chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 64) -> Optional[str]:
-        if not self.enabled or time.monotonic() < self._disabled_until:
+        if not self.enabled:
+            self.last_error = "disabled"
             return None
+        rem = self._disabled_until - time.monotonic()
+        if rem > 0:
+            self.last_error = f"cooldown ({rem:.0f}s left)"
+            return None
+
+        t0 = time.monotonic()
+        self.last_error = None
 
         key = self._get_api_key()
         headers = {"Content-Type": "application/json"}
@@ -150,20 +160,27 @@ class OrnithClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            self.last_latency_ms = int((time.monotonic() - t0) * 1000)
             choices = data.get("choices") or []
             if not choices:
+                self.last_error = "empty choices"
                 return None
             return (choices[0].get("message", {}).get("content") or "").strip()
         except urllib.error.HTTPError as e:
+            self.last_latency_ms = int((time.monotonic() - t0) * 1000)
             if e.code in (401, 403):
                 self._disabled_until = time.monotonic() + AUTH_COOLDOWN_SEC
+                self.last_error = f"HTTP {e.code} auth"
                 logger.warning("Ornith auth failed (HTTP %d); falling back to DeBERTa for %.0fs.", e.code, AUTH_COOLDOWN_SEC)
             else:
                 self._disabled_until = time.monotonic() + TRANSIENT_COOLDOWN_SEC
+                self.last_error = f"HTTP {e.code}"
                 logger.warning("Ornith HTTP %d; falling back to DeBERTa for %.0fs.", e.code, TRANSIENT_COOLDOWN_SEC)
             return None
         except Exception as e:
+            self.last_latency_ms = int((time.monotonic() - t0) * 1000)
             self._disabled_until = time.monotonic() + TRANSIENT_COOLDOWN_SEC
+            self.last_error = f"{type(e).__name__}: {e}"[:120]
             logger.warning("Ornith unreachable (%s); falling back to DeBERTa for %.0fs.", type(e).__name__, TRANSIENT_COOLDOWN_SEC)
             return None
 

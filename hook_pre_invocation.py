@@ -309,18 +309,39 @@ def main():
         print(json.dumps({"injectSteps": []}))
         return
 
+    conv_id = str(payload.get("conversationId") or "")
+    model_name = str(payload.get("modelName") or "")
+    trace_id = f"{conv_id[:8] or 'anon'}:{int(time.time() * 1000)}"
+    try:
+        from telemetry import emit as _atlas_emit
+    except Exception:
+        def _atlas_emit(*_a, **_kw):
+            pass
+
+    _atlas_emit("user", "done", trace_id=trace_id, conv_id=conv_id, label="User Prompt", snippet=user_prompt, meta={"cwd": cwd})
+    _atlas_emit("pre_hook", "working", trace_id=trace_id, conv_id=conv_id, parent="user", label="Pre-Turn Hook", snippet=user_prompt, meta={"cwd": cwd})
+
     # Phase 0: Zero-token KV-cache cold-resume / model-switch guard (before daemon/model call)
     guard_resp = _check_kv_guard(payload, transcript_path, user_prompt)
     if guard_resp is not None:
+        _atlas_emit("kv_guard", "waiting", trace_id=trace_id, conv_id=conv_id, parent="pre_hook", label="KV Guard", snippet="Cold-resume / model-switch warning")
+        _atlas_emit("pre_hook", "done", trace_id=trace_id, conv_id=conv_id, parent="user", label="Pre-Turn Hook", snippet="Blocked by KV Guard")
         print(json.dumps(guard_resp))
         return
 
     try:
         # Phase 1: Single-session DeBERTa Neural Gating + Skill Routing + Fix Lookup
         client = DaemonClient()
-        resp = client.pre_turn(user_prompt=user_prompt, cwd=cwd, fix_threshold=0.80)
+        resp = client.pre_turn(
+            user_prompt=user_prompt,
+            cwd=cwd,
+            fix_threshold=0.80,
+            trace_id=trace_id,
+            conv_id=conv_id,
+        )
 
         scores = resp.get("scores", {}) if isinstance(resp, dict) else {}
+        backend = resp.get("backend", "deberta") if isinstance(resp, dict) else "unknown"
         fix_directive = resp.get("fix_directive", "") if isinstance(resp, dict) else ""
         skill_directive = resp.get("skill_directive", "") if isinstance(resp, dict) else ""
 
@@ -334,6 +355,8 @@ def main():
         pre_scope_text = ""
         repo_overview_text = ""
         if cb_gate > 0.5 or mem_gate > 0.5:
+            _atlas_emit("retrieval", "working", trace_id=trace_id, conv_id=conv_id, parent="pre_hook", label="Mem0 + Code Retrieval", snippet=user_prompt, meta={"cb_gate": cb_gate, "mem_gate": mem_gate})
+            t_ret = time.monotonic()
             try:
                 from retrieval import TargetedVectorRetriever
                 retriever = TargetedVectorRetriever()
@@ -352,8 +375,9 @@ def main():
                     repo_overview_text = repo_overview
                 if formatted and formatted != pre_scope:
                     retrieval_text = f"### Retrieved Codebase References & Directives:\n{formatted}"
+                _atlas_emit("retrieval", "done", trace_id=trace_id, conv_id=conv_id, parent="pre_hook", label="Mem0 + Code Retrieval", snippet="context injected" if (pre_scope_text or repo_overview_text or retrieval_text) else "no hits", meta={"elapsed_ms": int((time.monotonic() - t_ret) * 1000), "cb_gate": cb_gate, "mem_gate": mem_gate})
             except Exception as e:
-                pass
+                _atlas_emit("retrieval", "error", trace_id=trace_id, conv_id=conv_id, parent="pre_hook", label="Mem0 + Code Retrieval", meta={"error": str(e)[:120]})
 
         # Phase 3: Build compact ephemeral directives (silent on zero-signal turns)
         active_gates = [f"{k.replace('needs_', '')}={v:.2f}" for k, v in scores.items() if v > 0.50]
@@ -458,6 +482,10 @@ def main():
                 f"{thread_directive}"
                 f"Do not wait for terminal input at the desk."
             )
+
+        _atlas_emit("pre_hook", "done", trace_id=trace_id, conv_id=conv_id, parent="user", label="Pre-Turn Hook", snippet=", ".join(active_gates) or "clean pass", meta={"backend": backend, "gates": active_gates, "away": is_away})
+        if conv_id:
+            _atlas_emit(f"agy:{conv_id}", "working", trace_id=trace_id, conv_id=conv_id, parent="pre_hook", model=model_name, label=os.path.basename(cwd) or "AGY", snippet=user_prompt, meta={"cwd": cwd, "transcript": transcript_path})
 
         if not directive_parts:
             print(json.dumps({"injectSteps": []}))

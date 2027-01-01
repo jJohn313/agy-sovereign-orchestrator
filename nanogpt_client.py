@@ -1138,11 +1138,22 @@ def run_plan(
     max_workers: int = 6,
     out_dir: Optional[Path] = None,
     allow_outside_repo: bool = False,
+    trace_id: str = "",
+    conv_id: str = "",
 ) -> Dict[str, Any]:
     """Execute planned workers in parallel (Map) and optionally synthesize one digest (Reduce)."""
+    try:
+        from telemetry import emit as _atlas_emit
+    except Exception:
+        def _atlas_emit(*_a, **_kw):
+            pass
+
     workers = list(plan.get("workers") or [])
     if not workers:
         return {"status": "unavailable", "fallback": "parent_orchestrator", "reason": "Empty plan."}
+
+    if not trace_id:
+        trace_id = f"ngpt:{int(time.time() * 1000)}"
 
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1150,6 +1161,8 @@ def run_plan(
 
     def _run_one(w: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.monotonic()
+        wid = str(w.get("id") or "worker")
+        wlabel = str(w.get("label") or wid)
         skill_names, loaded_skills = load_skills(w.get("skills") or [])
         target_files = w.get("files") if isinstance(w.get("files"), list) and w.get("files") else files
         user_text = collect_context(
@@ -1169,6 +1182,10 @@ def run_plan(
             skill_names=skill_names,
             has_images=bool(image_urls) and is_ui,
         )
+        _atlas_emit(f"nanogpt_worker:{wid}", "working", trace_id=trace_id, conv_id=conv_id,
+                    parent="nanogpt_plan", model=models[0] if models else "", label=wlabel,
+                    snippet=w.get("prompt") or "",
+                    meta={"worker_id": wid, "tier": tier_used, "skills": [n for n, _ in loaded_skills], "repo": repo})
         res = client.chat(
             system_prompt=sys_prompt,
             user_text=user_text,
@@ -1184,10 +1201,24 @@ def run_plan(
         res["tier"] = tier_used
         res["skills"] = [n for n, _ in loaded_skills]
         res["elapsed_sec"] = round(time.monotonic() - t0, 2)
+        out_file = ""
         if out_dir and res.get("status") == "ok":
             u = res.get("usage") or {}
             hdr = f"<!-- worker={res['id']} model={res.get('model')} skills={','.join(res['skills'])} in={u.get('prompt_tokens','?')} out={u.get('completion_tokens','?')} t={res['elapsed_sec']}s -->\n\n"
-            (out_dir / f"worker_{res['id']}.md").write_text(hdr + res.get("content", "") + "\n", encoding="utf-8")
+            out_path = out_dir / f"worker_{res['id']}.md"
+            out_path.write_text(hdr + res.get("content", "") + "\n", encoding="utf-8")
+            out_file = str(out_path)
+        u = res.get("usage") or {}
+        _atlas_emit(f"nanogpt_worker:{wid}", "done" if res.get("status") == "ok" else "error",
+                    trace_id=trace_id, conv_id=conv_id, parent="nanogpt_plan",
+                    model=str(res.get("model") or (models[0] if models else "")),
+                    label=wlabel,
+                    snippet=(res.get("content") or res.get("reason") or "")[:180],
+                    meta={"worker_id": wid, "tier": tier_used, "skills": res["skills"],
+                          "elapsed_ms": int(res["elapsed_sec"] * 1000),
+                          "tokens_in": u.get("prompt_tokens"), "tokens_out": u.get("completion_tokens"),
+                          "out_file": out_file, "error": res.get("reason") if res.get("status") != "ok" else None,
+                          "repo": repo})
         return res
 
     results_by_id: Dict[str, Dict[str, Any]] = {}
@@ -1228,6 +1259,11 @@ def run_plan(
         )
         reduce_text = redact_secrets(combined_reports[: max_input_chars * 2])
         _, r_models = resolve_model_chain(tier="reduce")
+        _atlas_emit("nanogpt_reduce", "working", trace_id=trace_id, conv_id=conv_id,
+                    parent="nanogpt_plan", model=r_models[0] if r_models else "",
+                    label="Reducer Digest", snippet=f"Synthesizing {len(succeeded)}/{len(ordered)} workers",
+                    meta={"repo": repo})
+        t_red = time.monotonic()
         digest_res = client.chat(
             system_prompt=reduce_sys,
             user_text=reduce_text,
@@ -1237,10 +1273,23 @@ def run_plan(
             keep_thinking=keep_thinking,
             ignore_cooldown=ignore_cooldown,
         )
+        digest_file = ""
         if out_dir and digest_res.get("status") == "ok":
             u = digest_res.get("usage") or {}
             hdr = f"<!-- nanogpt-digest model={digest_res.get('model')} workers={len(succeeded)}/{len(ordered)} in={u.get('prompt_tokens','?')} out={u.get('completion_tokens','?')} -->\n\n"
-            (out_dir / "digest.md").write_text(hdr + digest_res.get("content", "") + "\n", encoding="utf-8")
+            digest_path = out_dir / "digest.md"
+            digest_path.write_text(hdr + digest_res.get("content", "") + "\n", encoding="utf-8")
+            digest_file = str(digest_path)
+        ru = digest_res.get("usage") or {}
+        _atlas_emit("nanogpt_reduce", "done" if digest_res.get("status") == "ok" else "error",
+                    trace_id=trace_id, conv_id=conv_id, parent="nanogpt_plan",
+                    model=str(digest_res.get("model") or (r_models[0] if r_models else "")),
+                    label="Reducer Digest",
+                    snippet=(digest_res.get("content") or digest_res.get("reason") or "")[:180],
+                    meta={"elapsed_ms": int((time.monotonic() - t_red) * 1000),
+                          "tokens_in": ru.get("prompt_tokens"), "tokens_out": ru.get("completion_tokens"),
+                          "out_file": digest_file, "repo": repo,
+                          "error": digest_res.get("reason") if digest_res.get("status") != "ok" else None})
 
     return {
         "status": "ok",
@@ -1294,8 +1343,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         prompt_text = sys.stdin.read()
 
     exclude_list = [x.strip() for x in args.exclude.split(",") if x.strip()]
+    conv_id = os.getenv("AGY_CONVERSATION_ID") or os.getenv("ANTIGRAVITY_CONVERSATION_ID") or ""
+    trace_id = f"ngpt:{int(time.time() * 1000)}"
+    try:
+        from telemetry import emit as _atlas_emit
+    except Exception:
+        def _atlas_emit(*_a, **_kw):
+            pass
 
     if args.plan or args.run_plan:
+        _atlas_emit("nanogpt_plan", "working", trace_id=trace_id, conv_id=conv_id,
+                    parent=f"agy:{conv_id}" if conv_id else "", label="NanoGPT Planner",
+                    snippet=prompt_text or args.repo, meta={"repo": args.repo})
         if args.plan_file:
             plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
         else:
@@ -1307,6 +1366,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 exclude=exclude_list,
                 max_workers=args.max_workers,
             )
+        _atlas_emit("nanogpt_plan", "done", trace_id=trace_id, conv_id=conv_id,
+                    parent=f"agy:{conv_id}" if conv_id else "", model=str(plan.get("planner") or ""),
+                    label="NanoGPT Planner",
+                    snippet=f"{len(plan.get('workers') or [])} workers planned",
+                    meta={"repo": args.repo, "workers": [w.get("id") for w in (plan.get("workers") or [])]})
         if args.plan and not args.run_plan:
             _print_plan(plan, args.json)
             return 0
@@ -1343,6 +1407,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_workers=args.max_workers,
             out_dir=out_dir,
             allow_outside_repo=args.allow_outside_repo,
+            trace_id=trace_id,
+            conv_id=conv_id,
         )
         if args.json:
             print(json.dumps(res, indent=2))
@@ -1412,6 +1478,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         has_images=bool(image_urls),
     )
 
+    _atlas_emit("nanogpt_worker:single", "working", trace_id=trace_id, conv_id=conv_id,
+                parent=f"agy:{conv_id}" if conv_id else "", model=models[0] if models else "",
+                label="NanoGPT Single", snippet=prompt_text, meta={"tier": tier_used, "skills": [n for n, _ in loaded_skills], "repo": args.repo})
+    t_single = time.monotonic()
     result = client.chat(
         system_prompt=system_prompt,
         user_text=user_text,
@@ -1422,6 +1492,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         keep_thinking=args.keep_thinking,
         ignore_cooldown=args.ignore_cooldown,
     )
+    su = result.get("usage") or {}
+    _atlas_emit("nanogpt_worker:single", "done" if result.get("status") == "ok" else "error",
+                trace_id=trace_id, conv_id=conv_id, parent=f"agy:{conv_id}" if conv_id else "",
+                model=str(result.get("model") or (models[0] if models else "")), label="NanoGPT Single",
+                snippet=(result.get("content") or result.get("reason") or "")[:180],
+                meta={"tier": tier_used, "skills": [n for n, _ in loaded_skills],
+                      "elapsed_ms": int((time.monotonic() - t_single) * 1000),
+                      "tokens_in": su.get("prompt_tokens"), "tokens_out": su.get("completion_tokens"),
+                      "error": result.get("reason") if result.get("status") != "ok" else None, "repo": args.repo})
     result["tier"] = tier_used
     result["skills"] = [n for n, _ in loaded_skills]
     _emit(result, args.json)
