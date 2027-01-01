@@ -34,11 +34,50 @@ IDLE_TIMEOUT_SECONDS = int(os.getenv("AGY_IDLE_TIMEOUT", "20"))  # Auto-exit aft
 MAX_IPC_BYTES = 4 * 1024 * 1024
 
 
-def _recv_json_line(sock: socket.socket, max_bytes: int = MAX_IPC_BYTES) -> Optional[Dict[str, Any]]:
-    """Read a newline-delimited (or EOF-terminated) JSON object from a stream socket."""
+def _allowed_index_roots() -> List[str]:
+    env_roots = os.getenv("AGY_ALLOWED_INDEX_ROOTS", "").strip()
+    if env_roots:
+        return [os.path.realpath(r.strip()) for r in env_roots.split(os.pathsep) if r.strip()]
+    home = os.path.expanduser("~")
+    return [
+        os.path.realpath(os.path.join(home, "1_Projects")),
+        os.path.realpath(os.path.join(home, "Repositories")),
+        os.path.realpath(os.path.join(home, "Projects")),
+    ]
+
+
+def _is_allowed_repo_path(repo_path: str) -> Optional[str]:
+    """Resolve symlinks and verify repo_path sits strictly beneath an allowlisted root."""
+    if not repo_path:
+        return None
+    real = os.path.realpath(repo_path)
+    if not os.path.isdir(real):
+        return None
+    for root in _allowed_index_roots():
+        if real == root:
+            continue
+        try:
+            if os.path.commonpath([root, real]) == root:
+                return real
+        except ValueError:
+            continue
+    return None
+
+
+def _recv_json_line(
+    sock: socket.socket,
+    max_bytes: int = MAX_IPC_BYTES,
+    deadline_sec: float = 5.0,
+) -> Optional[Dict[str, Any]]:
+    """Read a newline-delimited (or EOF-terminated) JSON object with a wall-clock deadline."""
     chunks: List[bytes] = []
     total = 0
+    deadline = time.monotonic() + deadline_sec
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"IPC read exceeded {deadline_sec:.1f}s wall-clock deadline")
+        sock.settimeout(min(remaining, deadline_sec))
         chunk = sock.recv(min(65536, max_bytes - total + 1))
         if not chunk:
             break
@@ -75,7 +114,7 @@ class OrchestratorDaemon:
         self._reindex_lock = threading.Lock()
         self._active_reindexes: Set[str] = set()
 
-    def check_idle(self, force_seconds: Optional[int] = None) -> bool:
+    def check_idle(self, force_seconds: Optional[int] = None, unload_locked: bool = True) -> bool:
         """
         Check if idle time exceeded limit.
         If idle >= IDLE_TIMEOUT_SECONDS, offload VRAM and terminate daemon to release host RAM.
@@ -87,7 +126,12 @@ class OrchestratorDaemon:
                     return False
         elapsed = force_seconds if force_seconds is not None else (time.time() - self.last_activity_time)
         if elapsed >= IDLE_TIMEOUT_SECONDS:
-            if self.engine.model_loaded:
+            if force_seconds is None:
+                # Re-check immediately before committing to shutdown to close idle/reindex gap
+                with self._reindex_lock:
+                    if self._active_reindexes:
+                        return False
+            if unload_locked and self.engine.model_loaded:
                 self.engine.unload_vram()
             logger.info("Idle timeout reached (%.1fs >= %ds). Terminating daemon to reclaim RAM/VRAM.", elapsed, IDLE_TIMEOUT_SECONDS)
             self.running = False
@@ -95,12 +139,18 @@ class OrchestratorDaemon:
         return False
 
     def _idle_monitor_loop(self):
-        """Background thread checking for idle inactivity."""
+        """Background thread checking for idle inactivity (unloads VRAM outside self.lock)."""
         while self.running:
             time.sleep(2)
+            should_unload = False
             with self.lock:
-                if self.check_idle():
-                    break
+                if self.check_idle(unload_locked=False):
+                    should_unload = self.engine.model_loaded
+            if should_unload:
+                self.engine.unload_vram()
+                break
+            if not self.running:
+                break
 
     def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
         """Dispatch IPC requests."""
@@ -341,8 +391,8 @@ class OrchestratorDaemon:
 
         elif action == "async_reindex":
             repo_path = req.get("repo_path", "")
-            if repo_path and os.path.exists(repo_path):
-                norm_path = os.path.abspath(repo_path)
+            norm_path = _is_allowed_repo_path(repo_path)
+            if norm_path:
                 with self._reindex_lock:
                     if norm_path in self._active_reindexes:
                         return {"status": "already_running", "repo_path": norm_path}

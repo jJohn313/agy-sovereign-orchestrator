@@ -3,6 +3,7 @@ import re
 import shlex
 import signal
 import subprocess
+import threading
 import json
 from typing import List, Optional, Tuple
 
@@ -83,6 +84,7 @@ def _unwrap_command_tokens(tokens: List[str]) -> List[str]:
 
 class ExecTool:
     consecutive_eval_count: int = 0
+    _eval_lock = threading.Lock()
 
     DENYLIST = {
         "rofi", "fzf", "nano", "vim", "vi", "emacs",
@@ -92,7 +94,27 @@ class ExecTool:
 
     @classmethod
     def reset_eval_counter(cls) -> None:
-        cls.consecutive_eval_count = 0
+        with cls._eval_lock:
+            cls.consecutive_eval_count = 0
+
+    @staticmethod
+    def _build_headless_env() -> dict:
+        allow_keys = (
+            "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL",
+            "LC_CTYPE", "TMPDIR", "VIRTUAL_ENV", "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+        )
+        env = {k: os.environ[k] for k in allow_keys if k in os.environ}
+        env.update({
+            "PAGER": "cat",
+            "SYSTEMD_PAGER": "cat",
+            "GIT_PAGER": "cat",
+            "EDITOR": "cat",
+            "VISUAL": "cat",
+            "TERM": "dumb",
+            "DEBIAN_FRONTEND": "noninteractive",
+        })
+        return env
 
     ALLOWED_FLAGS = {
         "rofi": {"-dump-config", "-dump-theme", "-help", "-version"},
@@ -186,22 +208,16 @@ class ExecTool:
         if is_interactive:
             return json.dumps({"status": "err", "error": error_msg})
 
-        # Track evaluators
+        # Track evaluators (thread-safe)
         if ExecTool.is_inline_evaluator(cmd_str):
-            ExecTool.consecutive_eval_count += 1
+            with ExecTool._eval_lock:
+                ExecTool.consecutive_eval_count += 1
+                eval_count = ExecTool.consecutive_eval_count
         else:
             ExecTool.reset_eval_counter()
+            eval_count = 0
 
-        HEADLESS_ENV = {
-            **os.environ,
-            "PAGER": "cat",
-            "SYSTEMD_PAGER": "cat",
-            "GIT_PAGER": "cat",
-            "EDITOR": "cat",
-            "VISUAL": "cat",
-            "TERM": "dumb",
-            "DEBIAN_FRONTEND": "noninteractive",
-        }
+        HEADLESS_ENV = ExecTool._build_headless_env()
 
         try:
             proc = subprocess.Popen(
@@ -228,7 +244,7 @@ class ExecTool:
             stdout_payload = (stdout_raw or "").strip()
             error_payload = (stderr_raw or "").strip() or stdout_payload
 
-            if ExecTool.consecutive_eval_count >= 3:
+            if eval_count >= 3:
                 warning_msg = "\n\n[SYSTEM WARNING: REPL micro-probing detected. Consolidate further exploratory probes into a single batch test script or proceed directly to the file edit.]"
                 stdout_payload += warning_msg
                 if proc.returncode != 0:

@@ -31,6 +31,7 @@ class TestNanoGPTClient(unittest.TestCase):
         self.key_file = self.root / "nanogpt.env"
         self.state_file = self.root / "nanogpt_state.json"
         self.key_file.write_text("NANOGPT_API_KEY=sk-test-secret-123456\n", encoding="utf-8")
+        os.chmod(self.key_file, 0o600)
         self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
         self._env_patch.start()
         os.environ.pop("NANOGPT_API_KEY", None)
@@ -188,7 +189,104 @@ class TestNanoGPTClient(unittest.TestCase):
 
         tier, chain = ng.resolve_model_chain(skill_names=["code-simplification", "ponytail-audit"])
         self.assertEqual(tier, "refine")
-        self.assertEqual(chain[0], "deepseek/deepseek-v4.1-flash-1214")
+        self.assertEqual(chain[0], "qwen/qwen3-coder")
+
+    def test_dynamic_plan_infers_signals_and_honors_exclude(self):
+        signals = ng.detect_change_signals(["src/Panel.qml", "src/exec_guard.py"], "check performance")
+        self.assertTrue(signals["ui"])
+        self.assertTrue(signals["security"])
+        self.assertTrue(signals["perf"])
+
+        neg_signals = ng.detect_change_signals(["daemon.py"], "audit daemon (no UI)")
+        self.assertFalse(neg_signals["ui"])
+
+        # Fallback planner (Ornith returns None) uses live catalog + excludes ui/vision
+        plan = ng.build_plan(
+            prompt="audit orchestrator",
+            repo=str(self.root),
+            files=["daemon.py", "Panel.qml"],
+            exclude=["ui", "vision"],
+            ornith_chat_fn=lambda s, u: None,
+        )
+        self.assertEqual(plan["planner"], "deterministic_fallback")
+        tiers = {w["tier"] for w in plan["workers"]}
+        self.assertNotIn("ui", tiers)
+        self.assertNotIn("vision", tiers)
+        self.assertGreaterEqual(len(plan["workers"]), 4)
+
+        # Ornith planner strips hallucinated skills & keeps valid live skills
+        def fake_ornith(sys_p, user_p):
+            return json.dumps({
+                "workers": [
+                    {"id": "sec", "label": "Security", "tier": "security", "skills": ["security-and-hardening", "fake-skill"], "prompt": "Audit"},
+                    {"id": "ui", "label": "UI", "tier": "ui", "skills": ["taste-skill"], "prompt": "UI"},
+                ]
+            })
+
+        o_plan = ng.build_plan(
+            prompt="audit",
+            repo=str(self.root),
+            files=["daemon.py"],
+            exclude=["ui"],
+            ornith_chat_fn=fake_ornith,
+        )
+        self.assertEqual(o_plan["planner"], "ornith+backfill")
+        self.assertGreaterEqual(len(o_plan["workers"]), 4)
+        self.assertEqual(o_plan["workers"][0]["skills"], ["security-and-hardening"])
+        self.assertNotIn("ui", {w["tier"] for w in o_plan["workers"]})
+
+    def test_run_plan_map_reduce_and_all_fail_fallback(self):
+        calls = []
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            calls.append(payload["model"])
+            sys_txt = payload["messages"][0]["content"]
+            if "engineering reducer" in sys_txt:
+                return _FakeHTTPResponse({"model": "reducer-m", "choices": [{"message": {"content": "MERGED DIGEST"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
+            return _FakeHTTPResponse({"model": payload["model"], "choices": [{"message": {"content": "Finding X"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}})
+
+        client = ng.NanoGPTClient(key_file=self.key_file, state_file=self.state_file, opener=fake_open)
+        plan = {
+            "planner": "test",
+            "workers": [
+                {"id": "w1", "label": "W1", "tier": "review", "skills": ["code-review-and-quality"], "prompt": "check bugs"},
+                {"id": "w2", "label": "W2", "tier": "security", "skills": ["security-and-hardening"], "prompt": "check sec"},
+            ],
+        }
+        out_dir = self.root / "out"
+        res = ng.run_plan(plan, client, str(self.root), out_dir=out_dir)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["workers_ok"], 2)
+        self.assertEqual(res["digest"]["content"], "MERGED DIGEST")
+        self.assertTrue((out_dir / "plan.json").is_file())
+        self.assertTrue((out_dir / "worker_w1.md").is_file())
+        self.assertTrue((out_dir / "digest.md").is_file())
+
+        # All workers failing returns parent_orchestrator fallback
+        def fail_open(req, timeout=None):
+            raise urllib.error.URLError("offline")
+
+        fail_client = ng.NanoGPTClient(key_file=self.key_file, state_file=self.root / "s2.json", opener=fail_open)
+        fail_res = ng.run_plan(plan, fail_client, str(self.root))
+        self.assertEqual(fail_res["status"], "unavailable")
+        self.assertEqual(fail_res["fallback"], "parent_orchestrator")
+
+    def test_hardening_key_mode_and_repo_containment(self):
+        insecure = self.root / "bad.env"
+        insecure.write_text("NANOGPT_API_KEY=sk-secret\n", encoding="utf-8")
+        os.chmod(insecure, 0o644)
+        with self.assertRaises(PermissionError):
+            ng.load_api_key(insecure)
+
+        repo_dir = self.root / "repo"
+        repo_dir.mkdir()
+        secret_file = self.root / "outside.txt"
+        secret_file.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+        ctx_blocked = ng.collect_context("check", str(repo_dir), files=[str(secret_file)])
+        self.assertNotIn("TOP_SECRET_VALUE", ctx_blocked)
+        ctx_allowed = ng.collect_context("check", str(repo_dir), files=[str(secret_file)], allow_outside_repo=True)
+        self.assertIn("TOP_SECRET_VALUE", ctx_allowed)
 
     def test_collect_context_folds_logs_and_truncates(self):
         log_file = self.root / "pytest.log"

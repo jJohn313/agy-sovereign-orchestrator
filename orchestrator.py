@@ -381,7 +381,12 @@ class AgyOrchestrator:
         try:
             data = json.loads(clean_text)
             if isinstance(data, dict):
-                if data.get("status") in ("error", "err", "failed") or "error" in data or data.get("exit_code", 0) != 0:
+                exit_code = data.get("exit_code")
+                if (
+                    data.get("status") in ("error", "err", "failed")
+                    or "error" in data
+                    or (exit_code is not None and exit_code != 0)
+                ):
                     status = "err"
                     summary = str(data.get("error") or data.get("message") or clean_text)
                 else:

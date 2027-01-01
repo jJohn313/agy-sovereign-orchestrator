@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import mimetypes
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -95,33 +97,38 @@ SKILL_PRESETS: Dict[str, List[str]] = {
 TIER_MODELS: Dict[str, List[str]] = {
     "fast": [
         "deepseek/deepseek-v4.1-flash-1214",
-        "z-ai/glm-5.3-flash",
-        "xiaomi/mimo-v2.6-flash",
+        "qwen/qwen3-coder",
+        "longcat-2.0",
     ],
     "review": [
         "z-ai/glm-5.3",
+        "longcat-2.0",
         "deepseek/deepseek-v4.1-flash-1214",
-        "xiaomi/mimo-v2.6-pro",
     ],
     "refine": [
+        "qwen/qwen3-coder",
+        "longcat-2.0",
         "deepseek/deepseek-v4.1-flash-1214",
-        "z-ai/glm-5.3",
-        "xiaomi/mimo-v2.6-pro",
     ],
     "security": [
-        "orca/orcacyber-glm-5.3-flash",
+        "orca/orcacyber-flash-1.0",
         "z-ai/glm-5.3",
         "deepseek/deepseek-v4.1-flash-1214",
     ],
     "ui": [
+        "moonshotai/kimi-k2.6",
         "z-ai/glm-5.3-flash",
         "deepseek/deepseek-v4.1-flash-1214",
-        "xiaomi/mimo-v2.6-pro",
     ],
     "vision": [
+        "moonshotai/kimi-k2.6",
         "z-ai/glm-5.3-flash",
         "deepseek/deepseek-v4.1-flash-1214",
-        "xiaomi/mimo-v2.6-pro",
+    ],
+    "reduce": [
+        "deepseek/deepseek-v4.1-flash-1214",
+        "longcat-2.0",
+        "z-ai/glm-5.3",
     ],
     "deep": [
         "deepseek/deepseek-v4-pro-0813:thinking",
@@ -152,27 +159,42 @@ _SAFE_SKILL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
 
 
 def load_api_key(key_file: Optional[Path] = None) -> str:
-    """Load NANOGPT_API_KEY from environment or 0600 env file without echoing it."""
+    """Load NANOGPT_API_KEY from env or symlink-safe 0600 env file without echoing it."""
     env_key = os.getenv("NANOGPT_API_KEY", "").strip()
     if env_key:
         return env_key
     target = Path(key_file or os.getenv("NANOGPT_KEY_FILE", str(DEFAULT_KEY_FILE)))
-    if not target.is_file():
-        return ""
     try:
-        for raw_line in target.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("export "):
-                line = line[7:].strip()
-            if line.startswith("NANOGPT_API_KEY="):
-                val = line.split("=", 1)[1].strip()
-                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                    val = val[1:-1]
-                return val.strip()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(target), flags)
     except OSError:
         return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise PermissionError(
+                f"Refusing to read insecure NanoGPT key file {target} "
+                f"(mode {oct(stat.S_IMODE(st.st_mode))}; expected 0600)."
+            )
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            content = f.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if line.startswith("NANOGPT_API_KEY="):
+            val = line.split("=", 1)[1].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            return val.strip()
     return ""
 
 
@@ -539,6 +561,23 @@ class NanoGPTClient:
         }
 
 
+def _resolve_repo_input(raw_path: str, repo: str, allow_outside: bool = False) -> Optional[Path]:
+    repo_root = Path(repo).resolve()
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = repo_root / p
+    try:
+        resolved = p.resolve()
+    except OSError:
+        return None
+    if not allow_outside:
+        try:
+            resolved.relative_to(repo_root)
+        except ValueError:
+            return None
+    return resolved if resolved.is_file() else None
+
+
 def collect_context(
     prompt: str,
     repo: str,
@@ -547,6 +586,7 @@ def collect_context(
     logs: Optional[List[str]] = None,
     include_skeleton: bool = False,
     max_chars: int = MAX_INPUT_CHARS,
+    allow_outside_repo: bool = False,
 ) -> str:
     sections: List[str] = []
     if prompt:
@@ -576,10 +616,8 @@ def collect_context(
             pass
 
     for raw_file in files or []:
-        p = Path(raw_file)
-        if not p.is_absolute():
-            p = Path(repo) / p
-        if p.is_file():
+        p = _resolve_repo_input(raw_file, repo, allow_outside=allow_outside_repo)
+        if p is not None:
             try:
                 content = p.read_text(encoding="utf-8", errors="replace")
                 sections.append(f"## File: {raw_file}\n```\n{content}\n```")
@@ -587,10 +625,8 @@ def collect_context(
                 pass
 
     for raw_log in logs or []:
-        p = Path(raw_log)
-        if not p.is_absolute():
-            p = Path(repo) / p
-        if p.is_file():
+        p = _resolve_repo_input(raw_log, repo, allow_outside=allow_outside_repo)
+        if p is not None:
             try:
                 raw_text = p.read_text(encoding="utf-8", errors="replace")
                 folded = fold_log_output(raw_text, exit_code=1, max_lines=80)
@@ -629,17 +665,20 @@ def _emit(result: Dict[str, Any], as_json: bool) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="nanogpt-sub",
-        description="On-demand single-shot NanoGPT Pro sub-agent with live SKILL.md reuse and graceful fallback.",
+        description="On-demand single-shot & Map-Reduce NanoGPT Pro sub-agent with live SKILL.md reuse and graceful fallback.",
     )
     p.add_argument("--status", action="store_true", help="Show NanoGPT readiness, cooldown, and routing tiers.")
-    p.add_argument(
-        "--skill",
-        action="append",
-        default=[],
-        dest="skills",
+    p.add_argument("--plan", action="store_true", help="Use local Ornith + live SKILL.md catalog + diff signals to propose parallel passes (0 NanoGPT tokens).")
+    p.add_argument("--run-plan", action="store_true", help="Execute planned passes in parallel (Map) and optionally synthesize one digest (Reduce).")
+    p.add_argument("--plan-file", help="Load a saved plan JSON file for --run-plan.")
+    p.add_argument("--exclude", default="", help="Comma-separated tiers/lenses to exclude from planning/run (e.g. ui,vision).")
+    p.add_argument("--out-dir", help="Save plan.json, per-worker reports, and digest.md into this directory.")
+    p.add_argument("--no-reduce", action="store_true", help="Skip the single-shot NanoGPT reducer synthesis step.")
+    p.add_argument("--max-workers", type=int, default=6, help="Max concurrent NanoGPT workers for --run-plan.")
+    p.add_argument("--skill", action="append", default=[], dest="skills",
         help="Skill name, alias, comma-list, or preset (repeatable). Presets: refine, audit, ui-polish, ponytail-full.",
     )
-    p.add_argument("--tier", default="auto", choices=["auto", "fast", "review", "refine", "security", "ui", "vision", "deep"])
+    p.add_argument("--tier", default="auto", choices=["auto", "fast", "review", "refine", "security", "ui", "vision", "reduce", "deep"])
     p.add_argument("--model", help="Explicit NanoGPT model ID override.")
     p.add_argument("--deep", action="store_true", help="Use flagship 2x tier (e.g. DeepSeek V4 Pro / GLM 5.4).")
     p.add_argument("--prompt", default="", help="Task prompt, or '-' to read from stdin.")
@@ -653,11 +692,478 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-input-chars", type=int, default=MAX_INPUT_CHARS)
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
     p.add_argument("--temperature", type=float, default=0.1)
+    p.add_argument("--allow-outside-repo", action="store_true", help="Allow --file/--log paths outside --repo.")
     p.add_argument("--keep-thinking", action="store_true")
     p.add_argument("--ignore-cooldown", action="store_true")
     p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     p.add_argument("--soft-fail", action="store_true", help="Exit 0 with fallback message if NanoGPT is unavailable.")
     return p
+
+
+_UI_EXTS = {".css", ".scss", ".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte", ".qml", ".ui"}
+_UI_NAME_HINTS = ("ui/", "components/", "theme.", "icons.", "top_bar", "tier1", "tier2", "panel", "overlay", "layout", "style")
+_SEC_HINTS = ("auth", "token", "secret", "crypt", "hmac", "jwt", "patch", "exec", "shell", "guard", "mcp", "install", "ipc", "socket", "sanitize", "permission", "sudo", "security", "inject")
+_PERF_HINTS = ("perf", "cache", "index", "retriev", "daemon", "worker", "video", "art", "render", "loop", "async", "pool", "vec", "embed", "sql")
+_TEST_HINTS = ("test", "spec", "_test.", "test_")
+
+_PLAN_ALLOWED_TIERS = ("review", "security", "refine", "fast", "ui", "vision")
+
+
+def discover_skill_catalog(skills_dirs: Optional[List[Path]] = None) -> List[Dict[str, str]]:
+    """Dynamically discover all live SKILL.md names + short descriptions (no hardcoded list)."""
+    search_dirs = skills_dirs if skills_dirs is not None else DEFAULT_SKILLS_DIRS
+    seen = set()
+    catalog: List[Dict[str, str]] = []
+    for raw_base in search_dirs:
+        if not raw_base.is_dir():
+            continue
+        for child in sorted(raw_base.iterdir()):
+            skill_md = child / "SKILL.md"
+            if not child.is_dir() or not skill_md.is_file():
+                continue
+            try:
+                raw = skill_md.read_text(encoding="utf-8", errors="replace")[:1500]
+            except OSError:
+                continue
+            fm = _FRONTMATTER_RE.match(raw)
+            name = child.name
+            desc = ""
+            if fm:
+                for line in fm.group(0).splitlines():
+                    s = line.strip()
+                    if s.startswith("description:"):
+                        desc = s.split(":", 1)[1].strip().strip('"').strip("'")
+                        break
+            if name in seen:
+                continue
+            seen.add(name)
+            catalog.append({"name": name, "description": desc[:160]})
+    return catalog
+
+
+def list_changed_files(repo: str, diff_ref: Optional[str] = None, explicit_files: Optional[List[str]] = None) -> List[str]:
+    """Return unique list of relevant files from explicit --file, git diff, or working tree."""
+    out: List[str] = []
+    seen = set()
+    for f in explicit_files or []:
+        if f and f not in seen:
+            seen.add(f)
+            out.append(f)
+    if diff_ref is not None:
+        cmd = ["git", "diff", "--name-only"]
+        if diff_ref and diff_ref != "WORKING":
+            cmd.append(diff_ref)
+        try:
+            res = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=5.0)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    f = line.strip()
+                    if f and f not in seen:
+                        seen.add(f)
+                        out.append(f)
+        except Exception:
+            pass
+    if not out:
+        try:
+            res = subprocess.run(["git", "status", "--porcelain=v1"], cwd=repo, capture_output=True, text=True, timeout=5.0)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if len(line) >= 4:
+                        f = line[3:].strip().split(" -> ")[-1]
+                        if f and f not in seen:
+                            seen.add(f)
+                            out.append(f)
+        except Exception:
+            pass
+    return out[:60]
+
+
+def detect_change_signals(files: List[str], prompt: str = "") -> Dict[str, bool]:
+    """Infer audit lenses from touched file paths and prompt text so unmentioned axes aren't missed."""
+    lower_files = [f.lower() for f in files]
+    clean_p = re.sub(r"\b(?:no|without|skip|exclude|except)\s+(?:ui|ux|gui|visual|vision|screenshot[s]?|security|perf|performance|tests?)\b", "", (prompt or "").lower())
+    blob = " ".join(lower_files) + " " + clean_p
+    has_ui = (
+        any(Path(f).suffix in _UI_EXTS for f in lower_files)
+        or any(h in " ".join(lower_files) for h in _UI_NAME_HINTS)
+        or bool(re.search(r"\b(ui|ux|gui|layout|css|qml|screenshot|polish|design)\b", clean_p))
+    )
+    has_security = any(h in blob for h in _SEC_HINTS)
+    has_perf = any(h in blob for h in _PERF_HINTS)
+    has_tests = any(h in blob for h in _TEST_HINTS) or bool(re.search(r"\b(test|tests|coverage|regression|unit)\b", clean_p))
+    return {
+        "ui": has_ui,
+        "security": has_security,
+        "perf": has_perf,
+        "tests": has_tests,
+    }
+
+
+def _strip_json_fences_local(text: str) -> str:
+    clean = (text or "").strip()
+    if clean.startswith("```"):
+        lines = clean.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        clean = "\n".join(lines).strip()
+    return clean
+
+
+def _sanitize_workers(
+    raw_workers: List[Dict[str, Any]],
+    available_skills: set,
+    excluded: set,
+    max_workers: int,
+) -> List[Dict[str, Any]]:
+    cleaned: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for idx, w in enumerate(raw_workers or []):
+        if not isinstance(w, dict):
+            continue
+        tier = str(w.get("tier") or "review").strip().lower()
+        if tier not in _PLAN_ALLOWED_TIERS:
+            tier = "review"
+        if tier in excluded:
+            continue
+        wid = re.sub(r"[^a-z0-9_-]+", "-", str(w.get("id") or f"pass-{idx+1}").lower()).strip("-") or f"pass-{idx+1}"
+        if wid in seen_ids:
+            wid = f"{wid}-{idx+1}"
+        if wid in excluded:
+            continue
+        skills_in = w.get("skills") or []
+        if isinstance(skills_in, str):
+            skills_in = [skills_in]
+        valid_skills: List[str] = []
+        for s in skills_in:
+            r = resolve_skill_name(str(s))
+            if r and r in available_skills and r not in valid_skills:
+                valid_skills.append(r)
+        if not valid_skills:
+            continue
+        seen_ids.add(wid)
+        cleaned.append(
+            {
+                "id": wid,
+                "label": str(w.get("label") or wid).strip()[:80],
+                "tier": tier,
+                "skills": valid_skills[:2],
+                "prompt": str(w.get("prompt") or f"Focused {wid} pass on the supplied code/diff.").strip()[:400],
+                "why": str(w.get("why") or "").strip()[:160],
+                "models": list(TIER_MODELS.get(tier, TIER_MODELS["review"])),
+            }
+        )
+        if len(cleaned) >= max_workers:
+            break
+    return cleaned
+
+
+def _fallback_plan_workers(
+    available_skills: set,
+    signals: Dict[str, bool],
+    excluded: set,
+    max_workers: int,
+) -> List[Dict[str, Any]]:
+    candidates = [
+        {
+            "id": "bugs",
+            "label": "Bugs, races & edge cases",
+            "tier": "review",
+            "skills": ["code-review-and-quality", "doubt-driven-development"],
+            "prompt": "Find real bugs, subtle regressions, concurrency/IPC races, error-handling gaps, and untested edge cases. Cite exact file/symbol/lines.",
+            "why": "Core correctness & adversarial check",
+        },
+        {
+            "id": "security",
+            "label": "Security, auth & input validation",
+            "tier": "security",
+            "skills": ["security-and-hardening"],
+            "prompt": "Audit trust boundaries, command/shell execution, path traversal, symlinks, IPC permissions, secret handling, and untrusted input parsing.",
+            "why": "Inferred security/boundary surface" if signals.get("security") else "Baseline security pass",
+        },
+        {
+            "id": "refine",
+            "label": "Simplification & bloat audit",
+            "tier": "refine",
+            "skills": ["ponytail-audit", "code-simplification"],
+            "prompt": "Identify over-engineering, dead flexibility, duplicated logic, and stdlib/native replacements. One ranked entry per finding.",
+            "why": "Reduce complexity without changing behavior",
+        },
+        {
+            "id": "perf",
+            "label": "Performance & latency bottlenecks",
+            "tier": "refine",
+            "skills": ["performance-optimization"],
+            "prompt": "Find blocking I/O, unnecessary subprocess forks, redundant allocations, lock contention, cache misses, and slow hot paths.",
+            "why": "Inferred hot-path/I-O surface" if signals.get("perf") else "Baseline performance check",
+        },
+        {
+            "id": "tests",
+            "label": "Test gaps & reliability",
+            "tier": "fast",
+            "skills": ["test-driven-development"],
+            "prompt": "Audit missing regression tests, brittle assertions, and critical failure paths that lack automated coverage. Suggest concrete minimal test cases.",
+            "why": "Inferred test-coverage pass" if signals.get("tests") else "Protect against regressions",
+        },
+    ]
+    if signals.get("ui"):
+        candidates.append(
+            {
+                "id": "ui",
+                "label": "UI/UX spacing, contrast & polish",
+                "tier": "ui",
+                "skills": ["frontend-ui-engineering", "taste-skill"],
+                "prompt": "Critique layout hierarchy, spacing, contrast, overflow/truncation, affordances, and polish with minimal ready-to-apply edits.",
+                "why": "Inferred UI/style files touched",
+            }
+        )
+    return _sanitize_workers(candidates, available_skills, excluded, max_workers)
+
+
+def build_plan(
+    prompt: str,
+    repo: str,
+    diff_ref: Optional[str] = None,
+    files: Optional[List[str]] = None,
+    exclude: Optional[List[str]] = None,
+    max_workers: int = 6,
+    skills_dirs: Optional[List[Path]] = None,
+    ornith_chat_fn: Optional[Callable[[str, str], Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """Build a dynamic, zero-NanoGPT-cost parallel worker plan using Ornith + live SKILL.md catalog."""
+    catalog = discover_skill_catalog(skills_dirs=skills_dirs)
+    available_skills = {item["name"] for item in catalog}
+    changed = list_changed_files(repo, diff_ref=diff_ref, explicit_files=files)
+    signals = detect_change_signals(changed, prompt)
+    excluded = {x.strip().lower() for x in (exclude or []) if x.strip()}
+
+    planner_source = "deterministic_fallback"
+    workers: List[Dict[str, Any]] = []
+
+    allowed_tiers_list = [t for t in ("review", "security", "refine", "fast") if t not in excluded]
+    if signals.get("ui") and "ui" not in excluded:
+        allowed_tiers_list.append("ui")
+    if not allowed_tiers_list:
+        allowed_tiers_list = [t for t in _PLAN_ALLOWED_TIERS if t not in excluded] or ["review"]
+    tier_hint = ", ".join(allowed_tiers_list)
+
+    # Compact skill name list so Ornith always sees the full live catalog under 1.2KB
+    skill_names_csv = ", ".join(c["name"] for c in catalog)
+    sys_prompt = (
+        "You plan parallel NanoGPT code-audit workers. Output ONLY strict JSON (no markdown):\n"
+        '{"workers":[{"id":"short-id","label":"...","tier":"review|security|refine|fast|ui|vision",'
+        '"skills":["exact-skill-name"],"prompt":"...","why":"..."}]}\n'
+        "Rules:\n"
+        "- Use ONLY exact skill names from the live catalog.\n"
+        "- 1 or 2 focused complementary skills per worker (never dump all skills into one).\n"
+        f"- Spread across distinct tiers ({tier_hint}) for model-family diversity.\n"
+        "- Infer unmentioned axes from the touched files & signals.\n"
+        f"- Exclude tiers: {sorted(excluded) if excluded else 'none'}.\n"
+        f"- Return {min(5, max_workers)} to {max_workers} workers."
+    )
+    user_prompt = (
+        f"Request: {(prompt or 'Comprehensive audit & refinement')[:240]}\n"
+        f"Files: {', '.join(changed[:25]) or 'repo-wide'}\n"
+        f"Signals: {json.dumps(signals)}\n"
+        f"Skills: {skill_names_csv[:650]}"
+    )
+
+    raw_reply: Optional[str] = None
+    if ornith_chat_fn is not None:
+        raw_reply = ornith_chat_fn(sys_prompt, user_prompt)
+    elif os.getenv("NANOGPT_PLAN_NO_ORNITH", "").strip() != "1":
+        try:
+            from ornith_client import OrnithClient
+            oc = OrnithClient(timeout=20.0)
+            raw_reply = oc._chat(sys_prompt, user_prompt, max_tokens=1400)
+        except Exception:
+            raw_reply = None
+
+    if raw_reply:
+        try:
+            parsed = json.loads(_strip_json_fences_local(raw_reply))
+            raw_w = parsed.get("workers") if isinstance(parsed, dict) else None
+            if isinstance(raw_w, list):
+                workers = _sanitize_workers(raw_w, available_skills, excluded, max_workers)
+                if workers:
+                    planner_source = "ornith"
+        except (json.JSONDecodeError, ValueError):
+            workers = []
+
+    fallback_workers = _fallback_plan_workers(available_skills, signals, excluded, max_workers)
+    if not workers:
+        workers = fallback_workers
+    elif planner_source == "ornith" and len(workers) < min(4, len(fallback_workers)):
+        # Never let a truncated Ornith JSON silently skimp on active audit axes
+        existing_ids = {w["id"] for w in workers}
+        existing_skills = {s for w in workers for s in w.get("skills") or []}
+        for fw in fallback_workers:
+            if len(workers) >= max_workers:
+                break
+            if fw["id"] in existing_ids:
+                continue
+            if any(s in existing_skills for s in fw["skills"]):
+                continue
+            workers.append(fw)
+            existing_ids.add(fw["id"])
+            existing_skills.update(fw["skills"])
+        planner_source = "ornith+backfill"
+
+    return {
+        "planner": planner_source,
+        "repo": repo,
+        "files_considered": changed,
+        "signals": signals,
+        "excluded": sorted(excluded),
+        "workers": workers,
+    }
+
+
+def run_plan(
+    plan: Dict[str, Any],
+    client: NanoGPTClient,
+    repo: str,
+    diff_ref: Optional[str] = None,
+    files: Optional[List[str]] = None,
+    logs: Optional[List[str]] = None,
+    image_urls: Optional[List[str]] = None,
+    include_skeleton: bool = False,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_input_chars: int = MAX_INPUT_CHARS,
+    temperature: float = 0.1,
+    keep_thinking: bool = False,
+    ignore_cooldown: bool = False,
+    reduce_digest: bool = True,
+    max_workers: int = 6,
+    out_dir: Optional[Path] = None,
+    allow_outside_repo: bool = False,
+) -> Dict[str, Any]:
+    """Execute planned workers in parallel (Map) and optionally synthesize one digest (Reduce)."""
+    workers = list(plan.get("workers") or [])
+    if not workers:
+        return {"status": "unavailable", "fallback": "parent_orchestrator", "reason": "Empty plan."}
+
+    if out_dir:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+
+    def _run_one(w: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.monotonic()
+        skill_names, loaded_skills = load_skills(w.get("skills") or [])
+        target_files = w.get("files") if isinstance(w.get("files"), list) and w.get("files") else files
+        user_text = collect_context(
+            prompt=w.get("prompt") or "",
+            repo=repo,
+            diff_ref=diff_ref,
+            files=target_files,
+            logs=logs,
+            include_skeleton=include_skeleton,
+            max_chars=max_input_chars,
+            allow_outside_repo=allow_outside_repo,
+        )
+        is_ui = w.get("tier") in ("ui", "vision") or bool(image_urls)
+        sys_prompt = build_system_prompt(skills=loaded_skills, is_ui=is_ui)
+        tier_used, models = resolve_model_chain(
+            tier=w.get("tier") or "review",
+            skill_names=skill_names,
+            has_images=bool(image_urls) and is_ui,
+        )
+        res = client.chat(
+            system_prompt=sys_prompt,
+            user_text=user_text,
+            models=models,
+            image_urls=image_urls if is_ui else None,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            keep_thinking=keep_thinking,
+            ignore_cooldown=ignore_cooldown,
+        )
+        res["id"] = w.get("id")
+        res["label"] = w.get("label")
+        res["tier"] = tier_used
+        res["skills"] = [n for n, _ in loaded_skills]
+        res["elapsed_sec"] = round(time.monotonic() - t0, 2)
+        if out_dir and res.get("status") == "ok":
+            u = res.get("usage") or {}
+            hdr = f"<!-- worker={res['id']} model={res.get('model')} skills={','.join(res['skills'])} in={u.get('prompt_tokens','?')} out={u.get('completion_tokens','?')} t={res['elapsed_sec']}s -->\n\n"
+            (out_dir / f"worker_{res['id']}.md").write_text(hdr + res.get("content", "") + "\n", encoding="utf-8")
+        return res
+
+    results_by_id: Dict[str, Dict[str, Any]] = {}
+    pool_size = max(1, min(max_workers, len(workers)))
+    with ThreadPoolExecutor(max_workers=pool_size) as ex:
+        fut_map = {ex.submit(_run_one, w): w.get("id") for w in workers}
+        for fut in as_completed(fut_map):
+            r = fut.result()
+            results_by_id[str(r.get("id"))] = r
+
+    ordered = [results_by_id[str(w.get("id"))] for w in workers if str(w.get("id")) in results_by_id]
+    succeeded = [r for r in ordered if r.get("status") == "ok"]
+    if not succeeded:
+        reasons = "; ".join(f"{r.get('id')}: {r.get('reason')}" for r in ordered)
+        return {
+            "status": "unavailable",
+            "fallback": "parent_orchestrator",
+            "reason": f"All {len(ordered)} planned NanoGPT workers failed: {reasons[:300]}",
+            "workers": ordered,
+        }
+
+    digest_res: Optional[Dict[str, Any]] = None
+    if reduce_digest and len(succeeded) >= 2:
+        combined_reports = "\n\n---\n\n".join(
+            f"## Worker `{r['id']}` — {r.get('label')} (model={r.get('model')}, skills={','.join(r.get('skills') or [])})\n\n{r.get('content', '')}"
+            for r in succeeded
+        )
+        reduce_sys = (
+            "You are a senior engineering reducer synthesizing multiple parallel audit reports "
+            "into ONE sharp, deduplicated action plan. Preserve exact file/symbol/line citations. "
+            "Output sections: 1) Critical/High (merged & ranked), 2) Medium, 3) Low/Quick Wins, "
+            "4) Cross-model consensus & disagreements, 5) Suggested fix order. Never invent findings "
+            "not present in the worker reports."
+        )
+        reduce_text = redact_secrets(combined_reports[: max_input_chars * 2])
+        _, r_models = resolve_model_chain(tier="reduce")
+        digest_res = client.chat(
+            system_prompt=reduce_sys,
+            user_text=reduce_text,
+            models=r_models,
+            max_tokens=max(max_tokens, 16384),
+            temperature=0.1,
+            keep_thinking=keep_thinking,
+            ignore_cooldown=ignore_cooldown,
+        )
+        if out_dir and digest_res.get("status") == "ok":
+            u = digest_res.get("usage") or {}
+            hdr = f"<!-- nanogpt-digest model={digest_res.get('model')} workers={len(succeeded)}/{len(ordered)} in={u.get('prompt_tokens','?')} out={u.get('completion_tokens','?')} -->\n\n"
+            (out_dir / "digest.md").write_text(hdr + digest_res.get("content", "") + "\n", encoding="utf-8")
+
+    return {
+        "status": "ok",
+        "planner": plan.get("planner"),
+        "workers_ok": len(succeeded),
+        "workers_total": len(ordered),
+        "workers": ordered,
+        "digest": digest_res,
+        "fallback": None,
+    }
+
+
+def _print_plan(plan: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(plan, indent=2))
+        return
+    print(f"planner={plan['planner']}  files={len(plan['files_considered'])}  signals={json.dumps(plan['signals'])}")
+    if plan["excluded"]:
+        print(f"excluded={','.join(plan['excluded'])}")
+    print()
+    for i, w in enumerate(plan["workers"], 1):
+        skills = ",".join(w["skills"])
+        lead = (w.get("models") or ["?"])[0]
+        print(f"  {i}. [{w['id']}] {w['label']}  (tier={w['tier']} lead={lead} skills={skills})")
+        if w.get("why"):
+            print(f"     why: {w['why']}")
+        print(f"     cmd: nanogpt-sub --skill {skills} --tier {w['tier']} --prompt \"{w['prompt'][:90]}...\"")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -683,6 +1189,78 @@ def main(argv: Optional[List[str]] = None) -> int:
     if prompt_text == "-":
         prompt_text = sys.stdin.read()
 
+    exclude_list = [x.strip() for x in args.exclude.split(",") if x.strip()]
+
+    if args.plan or args.run_plan:
+        if args.plan_file:
+            plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
+        else:
+            plan = build_plan(
+                prompt=prompt_text,
+                repo=args.repo,
+                diff_ref=args.diff,
+                files=args.files,
+                exclude=exclude_list,
+                max_workers=args.max_workers,
+            )
+        if args.plan and not args.run_plan:
+            _print_plan(plan, args.json)
+            return 0
+
+        image_urls: List[str] = []
+        for raw_img in args.images:
+            img_path = Path(raw_img)
+            if not img_path.is_absolute():
+                img_path = Path(args.repo) / img_path
+            url, err = encode_image_data_url(img_path)
+            if err:
+                result = {"status": "unavailable", "fallback": "parent_orchestrator", "reason": err}
+                _emit(result, args.json)
+                return 0 if args.soft_fail else 2
+            if url:
+                image_urls.append(url)
+
+        out_dir = Path(args.out_dir) if args.out_dir else None
+        res = run_plan(
+            plan=plan,
+            client=client,
+            repo=args.repo,
+            diff_ref=args.diff,
+            files=args.files,
+            logs=args.logs,
+            image_urls=image_urls or None,
+            include_skeleton=args.skeleton,
+            max_tokens=args.max_tokens,
+            max_input_chars=args.max_input_chars,
+            temperature=args.temperature,
+            keep_thinking=args.keep_thinking,
+            ignore_cooldown=args.ignore_cooldown,
+            reduce_digest=not args.no_reduce,
+            max_workers=args.max_workers,
+            out_dir=out_dir,
+            allow_outside_repo=args.allow_outside_repo,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif res.get("status") == "ok":
+            print(f"<!-- nanogpt-sub run-plan planner={res.get('planner')} ok={res.get('workers_ok')}/{res.get('workers_total')} -->")
+            for r in res.get("workers") or []:
+                u = r.get("usage") or {}
+                print(
+                    f"  - {r.get('id'):10s} {r.get('status'):11s} model={r.get('model','-')} "
+                    f"in={u.get('prompt_tokens','-')} out={u.get('completion_tokens','-')} t={r.get('elapsed_sec','-')}s"
+                )
+            digest = res.get("digest") or {}
+            if digest.get("status") == "ok":
+                print("\n" + digest.get("content", ""))
+            elif res.get("workers"):
+                for r in res["workers"]:
+                    if r.get("status") == "ok":
+                        print(f"\n## {r.get('id')} ({r.get('model')})\n\n{r.get('content', '')}")
+        else:
+            print(f"[nanogpt-sub unavailable -> fallback={res.get('fallback', 'parent_orchestrator')}] {res.get('reason')}", file=sys.stderr)
+        return 0 if (res.get("status") == "ok" or args.soft_fail) else 2
+
     image_urls: List[str] = []
     for raw_img in args.images:
         img_path = Path(raw_img)
@@ -705,6 +1283,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         logs=args.logs,
         include_skeleton=args.skeleton,
         max_chars=args.max_input_chars,
+        allow_outside_repo=args.allow_outside_repo,
     )
     if not user_text and not image_urls:
         result = {
