@@ -27,7 +27,7 @@ You do not need the entire stack. Adopt one tier at a time — each layer fails 
 | **2 — Local SLM & Evidence Cards** | `ornith_client.py`, `ornith_triage.py` (`ornith-check`), `daemon.py`, `local_decision_engine.py`, `agy_handover.py` | 1 local SLM (or DeBERTa fallback) | ~1 hour |
 | **3 — Retrieval, Routing & Map-Reduce** | `retrieval.py`, `code_indexer.py`, `repo_intel_client.py`, `skill_router.py`, `fix_ledger.py`, `nanogpt_client.py`, `telemetry.py` | Local embeddings (+ optional remote worker) | Optional |
 
-**Tier 1 is the minimum viable subset:** register the two lifecycle hooks in `~/.gemini/config/hooks.json` and you immediately get KV-cache protection, real hit/bust telemetry, error-anchored log folding, and hardened shell checks with zero extra models and no daemon.
+**Tier 1 is the minimum viable subset:** register the two lifecycle hooks in `~/.gemini/config/hooks.json` (with `ORCH_PRIMARY_BACKEND=off` and `ORCH_GATE_MODE=lite`) to get KV-cache protection, real hit/bust telemetry, and silent zero-signal turns without any local SLM or NLI weights (the daemon still fails open if absent). Note that `./install.sh` installs the full stack by default.
 
 ---
 

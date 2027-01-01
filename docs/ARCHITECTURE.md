@@ -62,7 +62,7 @@ All log triage, repository orientation, and diff bucketing unify around a single
 **CLI modes (`ornith-check`):**
 - `cmd --ask "<question>" -- <cmd>` and `file --ask "<question>" <log>`: negation-aware focus ranking (e.g. `ignore X and Y`), strips register/module dumps (`Modules linked in:`/`RIP:`/`Tainted:`), preserves `"working"` inside `"not working"`, skips echoed `$ cmd` lines, `max_tokens=320`, and extracts `"summary"` if JSON truncates.
 - `orient "<repo-or-tool>" --ask "<task>"` and `warm`: resolves repositories locally (exact names bypass skip-list; fuzzy skips archives/backups; single `sem-find --` fallback confined to projects root), auto-builds `~/.cache/agy/repo_intel/<repo>/skeleton.json`, ranks symbols and matching class methods by task keywords, grounds cited full paths against the skeleton, and reports branch, dirty files, remotes, stack, and `test_cmd`.
-- `service <unit> [--host <host>]`, `crash`, `git [repo]`, `repo [repo] [--refresh]`, and `eval`.
+- `service <unit> [--host <host>]`, `remote [unit] [--host <host>]`, `crash`, `git [repo]`, `repo [repo] [--refresh]`, and `eval`.
 
 **Hook gating:**
 - `PreInvocation` auto-triage runs **only once per fresh `USER_INPUT`** (cached `_is_fresh_user_turn`), ignores pasted quotes and inline/fenced code (`_strip_quoted_lines`), triggers only on unquoted unit names or explicit crash tokens (`oom`/`segfault`/`panic`/`traceback`/`coredump`), runs inside a hard `4.0s` wall-clock budget (`3.0s` SLM timeout), and stays silent on vague/chat turns.

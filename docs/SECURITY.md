@@ -6,7 +6,7 @@ This document summarizes the orchestrator's security posture grouped by trust bo
 
 - **Private UDS socket (`daemon.py`):** `~/.config/agy/orchestrator.sock` is bound under `umask(0o077)` with `0600` permissions.
 - **Lockfile inode safety (`daemon.py`, `hook_pre_invocation.py`):** `flock` lockfiles are **never unlinked**, preventing inode-swap races between concurrent processes.
-- **Symlink-resistant state access (`hook_pre_invocation.py`):** KV-guard lock and state files are opened with `O_NOFOLLOW` under `fcntl.flock`.
+- **Symlink-resistant locking & atomic state (`hook_pre_invocation.py`):** `.kv_guard.lock` is opened with `O_NOFOLLOW` under `fcntl.flock`; the KV-guard state file is written atomically via `mkstemp` + `fchmod(0o600)` + `os.replace` (capped at 200 entries, pruned to newest 100).
 - **No permission TOCTOU (`nanogpt_client.py`, `ornith_triage.py`):** `_atomic_write_json` calls `os.fchmod(fd, 0o600)` *before* `fdopen`. Raw diagnostic evidence bundles use `mkstemp` + `fchmod(0600)` before writing content.
 - **Least-privilege artifacts:** `~/.config/agy/env` (`0600`), telemetry log `~/.cache/agy/atlas_events.jsonl` (`0600`), handover briefs (`0600` inside `0700` `~/.cache/agy/handovers/`), and `0600` non-symlink enforcement on local SLM API key files.
 - **Atomic cache & config writes:** skill vector cache, repo skeletons, and `mcps.json` use temp-file + `os.replace` under locking where concurrent writers are possible.
