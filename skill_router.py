@@ -28,9 +28,10 @@ logger = logging.getLogger("agy.skill_router")
 
 CACHE_PATH = os.path.expanduser("~/.cache/agy/skill_router_cache.json")
 
-SKILL_DIRS = [
-    os.path.expanduser("~/.gemini/skills"),
-    os.path.expanduser("~/.gemini/config/plugins/ponytail/skills"),
+SKILL_DIRS = [os.path.expanduser("~/.gemini/skills")] + [
+    os.path.expanduser(d.strip())
+    for d in os.getenv("ORCH_EXTRA_SKILL_DIRS", "").split(":")
+    if d.strip()
 ]
 
 # Only user-facing builtins actually registered in the CLI <skills> prompt.

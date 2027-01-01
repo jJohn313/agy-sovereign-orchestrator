@@ -25,7 +25,7 @@ class TestJevClient(unittest.TestCase):
             client = JevClient(api_key="")
             scores = client.gate_pre_turn(
                 user_prompt="Run tests",
-                cwd="/home/john",
+                cwd="/home/user",
                 available_tools=["git", "terminal"],
             )
         self.assertEqual(scores, FALLBACK_PRE_GATING)
@@ -62,7 +62,7 @@ class TestJevClient(unittest.TestCase):
         mock_urlopen.return_value = mock_resp
 
         client = JevClient(api_key="test-key")
-        scores = client.gate_pre_turn("git status", "/home/john", ["git", "filesystem"])
+        scores = client.gate_pre_turn("git status", "/home/user", ["git", "filesystem"])
         self.assertAlmostEqual(scores["needs_git"], 0.92)
         self.assertAlmostEqual(scores["needs_filesystem"], 0.88)
         self.assertAlmostEqual(scores["needs_terminal"], 0.15)
@@ -74,7 +74,7 @@ class TestJevClient(unittest.TestCase):
         mock_urlopen.side_effect = TimeoutError("Connection timed out after 1.5s")
 
         client = JevClient(api_key="test-key", timeout=1.5)
-        scores = client.gate_pre_turn("Inspect code", "/home/john", ["git"])
+        scores = client.gate_pre_turn("Inspect code", "/home/user", ["git"])
         self.assertEqual(scores, FALLBACK_PRE_GATING)
 
 
@@ -138,8 +138,8 @@ class TestMetaToolsAndRegistry(unittest.TestCase):
         self.assertIn("config_hubs", anchors)
 
         initial_len = len(anchors["workspace_paths"])
-        registry.update_registry_delta(["/home/john/NewProjectDir"])
-        self.assertIn("/home/john/NewProjectDir", registry.system_anchors["workspace_paths"])
+        registry.update_registry_delta(["/home/user/NewProjectDir"])
+        self.assertIn("/home/user/NewProjectDir", registry.system_anchors["workspace_paths"])
 
 
 class TestPostTurnHook(unittest.TestCase):

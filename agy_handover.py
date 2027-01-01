@@ -3,7 +3,7 @@
 agy-handover: 0-Gemini-quota conversation handover tool.
 
 Reads an AGY transcript.jsonl (stripping raw tool dumps, thinking blocks, and
-system noise), redacts secrets BEFORE truncation, summarizes via local Moonveil
+system noise), redacts secrets BEFORE truncation, summarizes via a local/remote
 ornith-1.5-9b (rolling chunked summary for arbitrarily large chats) with a
 deterministic no-LLM fallback, saves the brief (0600 inside 0700 dir), and
 hands off via ConversationService/CreateConversation (inside AGY) or clipboard /
@@ -29,8 +29,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity-cli/brain")
 HANDOVER_DIR = os.path.expanduser("~/.cache/agy/handovers")
-MOONVEIL_KEY_FILE = os.path.expanduser("~/.config/agy/moonveil_llm_key")
-DEFAULT_SSH_HOST = os.getenv("ORNITH_SSH_HOST", "moonveil")
+DEFAULT_KEY_FILE = os.path.expanduser("~/.config/agy/llm_api_key")
+DEFAULT_SSH_HOST = os.getenv("ORNITH_SSH_HOST", os.getenv("ORCH_REMOTE_HOST", ""))
 DEFAULT_MODEL = os.getenv("ORNITH_MODEL", "ornith-1.5-9b")
 DEFAULT_CHUNK_CHARS = 24_000  # conservative for dense code/JSON inside 32k/slot (-c 65536 -np 2)
 MAX_RUNNING_CHARS = 6_000
@@ -540,11 +540,11 @@ def _escape_xml_delims(text: str) -> str:
 
 
 def _read_local_key() -> str:
-    for env_name in ("ORNITH_API_KEY", "MOONVEIL_LLM_KEY"):
+    for env_name in ("ORNITH_API_KEY", "ORCH_LLM_KEY"):
         val = os.getenv(env_name, "").strip()
         if val:
             return val
-    key_file = os.getenv("MOONVEIL_LLM_KEY_FILE", "").strip() or MOONVEIL_KEY_FILE
+    key_file = os.getenv("ORCH_LLM_KEY_FILE", "").strip() or DEFAULT_KEY_FILE
     try:
         if os.path.exists(key_file):
             with open(key_file, "r", encoding="utf-8") as f:
@@ -590,7 +590,7 @@ def _build_ssh_command(ssh_host: str, remote_py: str) -> List[str]:
 
 
 def _call_ornith_ssh(ssh_host: str, payload: Dict[str, Any], api_key: str, timeout: int = REMOTE_TIMEOUT_S) -> str:
-    """Call Moonveil loopback :11435 over SSH without leaking the API key in argv/ps."""
+    """Call remote loopback SLM endpoint over SSH without leaking the API key in argv/ps."""
     remote_py = (
         "import json, sys, urllib.error, urllib.request\n"
         "env = json.loads(sys.stdin.read())\n"
@@ -637,7 +637,7 @@ def summarize_with_ornith(
 
     api_key = _read_local_key()
     if not api_key:
-        print("[warn] No Moonveil API key found (ORNITH_API_KEY / MOONVEIL_LLM_KEY / moonveil_llm_key).", file=sys.stderr)
+        print("[warn] No local SLM API key found (ORNITH_API_KEY / ORCH_LLM_KEY / llm_api_key).", file=sys.stderr)
     call_fn = (
         (lambda p: _call_ornith_direct(direct_url, p, api_key))
         if direct_url
@@ -833,7 +833,7 @@ def copy_to_clipboard(text: str) -> bool:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="0-Gemini-quota AGY conversation handover via Moonveil Ornith.")
+    ap = argparse.ArgumentParser(description="0-frontier-quota AGY conversation handover via local/remote SLM.")
     ap.add_argument("--id", help="Source conversation ID or unique prefix (defaults to active or latest).")
     ap.add_argument("--list", action="store_true", help="List recent conversations and exit.")
     ap.add_argument("--cwd", help="Workspace directory for git status/diff snapshot.")

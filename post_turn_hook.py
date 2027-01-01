@@ -54,7 +54,7 @@ class PostTurnHook:
         self._custom_jev = jev_client is not None
         self._jev_client = jev_client
         self._registry = registry
-        self.user_id = user_id or os.getenv("MEM0_USER", "john")
+        self.user_id = user_id or os.getenv("MEM0_USER", "default")
         self._memory = None
         self.git_indexer = IncrementalGitIndexer(WORKSPACES_DB_PATH)
         ensure_sqlite_wal(WORKSPACES_DB_PATH)
@@ -124,7 +124,7 @@ class PostTurnHook:
         return self._memory
 
     def _commit_memory(self, text: str) -> bool:
-        """Commit memory to Mem0 via shared Moonveil hub client (offline outbox safe)."""
+        """Commit memory to Mem0 via optional shared hub client (offline outbox safe)."""
         try:
             bin_dir = os.path.expanduser("~/.local/bin")
             if bin_dir not in sys.path:

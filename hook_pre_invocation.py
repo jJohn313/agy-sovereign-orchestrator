@@ -12,6 +12,7 @@ import concurrent.futures
 import fcntl
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -539,49 +540,65 @@ def main():
             is_away = True
             away_reasons.append("Connected via remote SSH session")
 
-        # 4. All DPMS monitors off (skip subprocess if away is already detected)
-        if not is_away:
+        # 4. All DPMS monitors off (optional Hyprland check; skip if away already detected)
+        if not is_away and shutil.which("hyprctl"):
             try:
                 res_dpms = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=2)
                 if res_dpms.returncode == 0 and res_dpms.stdout.strip():
                     mon_data = json.loads(res_dpms.stdout)
                     if mon_data and all(not m.get("dpmsStatus", True) for m in mon_data):
                         is_away = True
-                        away_reasons.append("All Hyprland monitors powered off (DPMS off)")
+                        away_reasons.append("All display monitors powered off (DPMS off)")
             except Exception:
                 pass
 
         if is_away:
             reasons_str = "; ".join(away_reasons)
             away_thread_id = None
-            try:
-                voice_hub_dir = os.path.expanduser("~/1_Projects/agy-voice-hub")
-                if os.path.isdir(voice_hub_dir) and voice_hub_dir not in sys.path:
-                    sys.path.insert(0, voice_hub_dir)
-                from agy_voice.discord_hub import get_or_create_workflow_thread
-                conv_tag = "session"
-                if transcript_path:
-                    parts = transcript_path.split("/")
-                    for p in parts:
-                        if len(p) == 36 and p.count("-") == 4:
-                            conv_tag = p[:8]
-                            break
-                thread_name = f"Away: AGY [{conv_tag}] ({os.path.basename(cwd) or '~'})"
-                away_thread_id = get_or_create_workflow_thread(thread_name)
-            except Exception:
-                pass
+            voice_hub_dir = os.path.expanduser(os.getenv("ORCH_VOICE_HUB_DIR", "").strip())
+            if voice_hub_dir and os.path.isdir(voice_hub_dir):
+                try:
+                    if voice_hub_dir not in sys.path:
+                        sys.path.insert(0, voice_hub_dir)
+                    from agy_voice.discord_hub import get_or_create_workflow_thread
+                    conv_tag = "session"
+                    if transcript_path:
+                        parts = transcript_path.split("/")
+                        for p in parts:
+                            if len(p) == 36 and p.count("-") == 4:
+                                conv_tag = p[:8]
+                                break
+                    thread_name = f"Away: AGY [{conv_tag}] ({os.path.basename(cwd) or '~'})"
+                    away_thread_id = get_or_create_workflow_thread(thread_name)
+                except Exception:
+                    pass
 
             safe_tid = str(away_thread_id).strip() if away_thread_id else ""
             if not re.match(r"^\d{1,20}$", safe_tid):
                 safe_tid = ""
-            thread_directive = f"3. An isolated Discord thread has been spawned for this session: Thread ID `{safe_tid}`. Route updates via `/home/john/scripts/discord_voice_bot.py --channel {safe_tid} --summary ...`\n" if safe_tid else ""
+            user_label = os.getenv("ORCH_USER_LABEL", "The user").strip() or "The user"
+            tg_cmd = os.getenv("ORCH_AWAY_TELEGRAM_CMD", "").strip()
+            dc_cmd = os.getenv("ORCH_AWAY_DISCORD_CMD", "").strip()
+            notify_lines = []
+            if tg_cmd:
+                notify_lines.append(f"- Post summaries via `{tg_cmd} --summary ...`")
+            if dc_cmd:
+                notify_lines.append(f"- High-priority voice briefing via `{dc_cmd} --voice ...`")
+            if safe_tid and dc_cmd:
+                notify_lines.append(f"- Session thread ID `{safe_tid}`: route updates via `{dc_cmd} --channel {safe_tid} --summary ...`")
+            notify_block = ("\n".join(notify_lines) + "\n") if notify_lines else ""
+
+            if notify_block:
+                away_body = (
+                    f"{user_label} is NOT at the desk. When finishing a task, reaching a milestone, or requiring input:\n"
+                    f"{notify_block}"
+                )
+            else:
+                away_body = f"{user_label} is NOT at the desk.\n"
 
             directive_parts.append(
                 f"[REMOTE / AWAY MODE DETECTED: {reasons_str}]\n"
-                f"John is NOT at his desk. When finishing a task, reaching a milestone, or requiring input:\n"
-                f"1. Post summaries and screenshots into his dedicated Telegram Forum Topic using `/home/john/scripts/telegram_voice.py --summary ...`\n"
-                f"2. High-priority voice briefing/decision can be dispatched via Discord voice (`/home/john/scripts/discord_voice_bot.py --voice ...`).\n"
-                f"{thread_directive}"
+                f"{away_body}"
                 f"Do not wait for terminal input at the desk."
             )
 

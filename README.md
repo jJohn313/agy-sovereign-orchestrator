@@ -115,9 +115,11 @@ AGY_KV_GUARD="1"
 AGY_IDLE_TIMEOUT="20"
 # Local JSONL telemetry bus (0 disables)
 ATLAS_TELEMETRY="1"
-# Optional OpenAI-compatible local SLM (legacy MOONVEIL_* prefix kept for compatibility)
-MOONVEIL_LLM_URL="http://127.0.0.1:11434/v1/chat/completions"
-MOONVEIL_LLM_MODEL="ornith-1.5-9b"
+# Optional OpenAI-compatible local SLM
+ORCH_LLM_URL="http://127.0.0.1:11434/v1/chat/completions"
+ORCH_LLM_MODEL="ornith-1.5-9b"
+# Root directory searched by `ornith-check orient` / `warm`
+ORCH_PROJECTS_DIR="~/projects"
 # Optional local NLI fallback mode ("lite" skips loading NLI weights)
 # ORCH_GATE_MODE="lite"
 # Namespace for optional episodic memory

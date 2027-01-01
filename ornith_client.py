@@ -1,10 +1,10 @@
 """
-Stdlib client for self-hosted Ornith-1.5-9B on Moonveil (llama-server).
+Stdlib client for a self-hosted OpenAI-compatible SLM (e.g. llama-server).
 
 Used as the primary System-1 backend inside OrchestratorDaemon; returns None on
 any network/auth/parse failure so callers seamlessly fall back to local DeBERTa.
-Uses non-thinking mode + prompt caching and an in-process cooldown circuit breaker
-so a down/busy Moonveil never stalls turns.
+Uses non-thinking mode + prompt caching and a cross-process cooldown circuit
+breaker so a down/busy local SLM never stalls turns.
 """
 
 import json
@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-_DEFAULT_ALLOWED_HOSTS = {"192.168.178.67", "localhost", "127.0.0.1", "::1"}
+_DEFAULT_ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -34,7 +34,7 @@ def _is_allowed_llm_url(url: str) -> bool:
         if parsed.scheme not in ("http", "https"):
             return False
         host = (parsed.hostname or "").lower()
-        extra = {h.strip().lower() for h in os.getenv("MOONVEIL_ALLOWED_HOSTS", "").split(",") if h.strip()}
+        extra = {h.strip().lower() for h in os.getenv("ORCH_ALLOWED_HOSTS", "").split(",") if h.strip()}
         return host in (_DEFAULT_ALLOWED_HOSTS | extra)
     except Exception:
         return False
@@ -42,8 +42,8 @@ from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("agy.ornith_client")
 
-DEFAULT_URL = "http://192.168.178.67:11434/v1/chat/completions"
-DEFAULT_KEY_FILE = os.path.expanduser("~/.config/agy/moonveil_llm_key")
+DEFAULT_URL = "http://127.0.0.1:11434/v1/chat/completions"
+DEFAULT_KEY_FILE = os.path.expanduser("~/.config/agy/llm_api_key")
 DEFAULT_MODEL = "ornith-1.5-9b"
 DEFAULT_TIMEOUT = 1.8
 TRANSIENT_COOLDOWN_SEC = 30.0
@@ -148,7 +148,7 @@ def _save_persisted_cooldown(until_wall: float) -> None:
 
 
 class OrnithClient:
-    """Thin HTTP client for Moonveil's Ornith-1.5-9B with cross-process cooldown circuit breaker."""
+    """Thin HTTP client for an OpenAI-compatible local SLM with cross-process cooldown circuit breaker."""
 
     def __init__(
         self,
@@ -157,9 +157,9 @@ class OrnithClient:
         model: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
     ):
-        self.url = url or os.getenv("MOONVEIL_LLM_URL", DEFAULT_URL)
-        self.key_file = key_file or os.getenv("MOONVEIL_LLM_KEY_FILE", DEFAULT_KEY_FILE)
-        self.model = model or os.getenv("MOONVEIL_LLM_MODEL", DEFAULT_MODEL)
+        self.url = url or os.getenv("ORCH_LLM_URL", DEFAULT_URL)
+        self.key_file = key_file or os.getenv("ORCH_LLM_KEY_FILE", DEFAULT_KEY_FILE)
+        self.model = model or os.getenv("ORCH_LLM_MODEL", DEFAULT_MODEL)
         self.timeout = timeout
         self._disabled_until: float = 0.0
         self._cached_key: Optional[str] = None
@@ -185,7 +185,7 @@ class OrnithClient:
         return mode not in ("deberta", "local", "off", "none")
 
     def _get_api_key(self) -> str:
-        env_key = os.getenv("MOONVEIL_LLM_KEY", "").strip()
+        env_key = os.getenv("ORCH_LLM_KEY", "").strip()
         if env_key:
             return env_key
         if self._cached_key is None:

@@ -10,7 +10,7 @@ Unifies three workflows around a single fail-open contract:
 Design invariants:
 - Deterministic pre-filtering ALWAYS runs first (ANSI strip, duplicate collapse,
   verbatim signal extraction, mechanical diff exclusion).
-- Ornith is strictly optional and fail-open: if Moonveil/Ornith is unreachable,
+- Ornith is strictly optional and fail-open: if the local SLM is unreachable,
   times out, returns invalid JSON, or fails the false-clean/hallucination guard,
   everything returns a clean deterministic EvidenceCard with zero exceptions.
 - Every raw bundle is saved with mode 0600 so callers can inspect exact lines.
@@ -368,7 +368,7 @@ def extract_unit_names(prompt: str) -> List[str]:
 
 
 _SECRET_ENV_KEYS = (
-    "MOONVEIL_LLM_KEY", "NANOGPT_API_KEY", "OPENAI_API_KEY",
+    "ORCH_LLM_KEY", "ORNITH_API_KEY", "NANOGPT_API_KEY", "OPENAI_API_KEY",
     "RESEND_API_KEY", "STRIPE_API_KEY", "GITHUB_TOKEN",
 )
 _MAX_PROBE_OUT_CHARS = 4 * 1024 * 1024
@@ -1412,10 +1412,15 @@ def run_ornith_eval(
     }
 
 
-_SKIP_WARM_RE = re.compile(
-    r"(?:archive|backup|\bold\b|just a test|customgh|hyprland-master|dots-hyprland-source|hermes-agent|^eww$|^logs$)",
-    re.IGNORECASE,
-)
+DEFAULT_PROJECTS_DIR = os.path.expanduser(os.getenv("ORCH_PROJECTS_DIR") or "~/projects")
+_DEFAULT_SKIP_PROJECT_RE = r"(?:archive|backup|\bold\b|^logs$)"
+try:
+    _SKIP_WARM_RE = re.compile(
+        os.getenv("ORCH_SKIP_PROJECT_RE") or _DEFAULT_SKIP_PROJECT_RE,
+        re.IGNORECASE,
+    )
+except re.error:
+    _SKIP_WARM_RE = re.compile(_DEFAULT_SKIP_PROJECT_RE, re.IGNORECASE)
 
 
 def _is_skipped_project_name(name: str) -> bool:
@@ -1424,7 +1429,7 @@ def _is_skipped_project_name(name: str) -> bool:
 
 def resolve_project_repo(
     query: str,
-    projects_dir: str = "/home/john/1_Projects",
+    projects_dir: str = DEFAULT_PROJECTS_DIR,
 ) -> Optional[Path]:
     """Deterministically resolve a repo name, absolute path, or tool concept to a local git repo root."""
     q = (query or "").strip()
@@ -1558,7 +1563,7 @@ def orient_repo_card(
     force_refresh: bool = False,
     use_ornith: bool = True,
     ornith_chat_fn: Optional[Callable[[str, str], Optional[str]]] = None,
-    projects_dir: str = "/home/john/1_Projects",
+    projects_dir: str = DEFAULT_PROJECTS_DIR,
 ) -> EvidenceCard:
     """Resolve a repo/tool name, auto-index if uncached, and return a compact orientation card."""
     t0 = time.monotonic()
@@ -1687,7 +1692,7 @@ def orient_repo_card(
 
 
 def warm_active_repos(
-    projects_dir: str = "/home/john/1_Projects",
+    projects_dir: str = DEFAULT_PROJECTS_DIR,
     max_files: int = 120,
 ) -> Dict[str, Any]:
     """Build/refresh local repo_intel skeleton.json for all active git repos under `projects_dir`."""
@@ -1729,7 +1734,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_svc = sub.add_parser("service", help="Inspect systemd unit status & error journal.")
     p_svc.add_argument("unit")
-    p_svc.add_argument("--host", default=None, help="Optional SSH host (e.g. moonveil).")
+    p_svc.add_argument("--host", default=None, help="Optional SSH host (e.g. slm-host).")
 
     sub.add_parser("crash", help="Check failed units, coredumps, and kernel/OOM errors.")
 
@@ -1740,8 +1745,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_repo.add_argument("repo", nargs="?", default=os.getcwd())
     p_repo.add_argument("--refresh", action="store_true", help="Force local skeleton refresh first.")
 
-    p_mv = sub.add_parser("moonveil", help="Inspect a service or failed units on Moonveil via SSH.")
-    p_mv.add_argument("unit", nargs="?", default="")
+    p_rem = sub.add_parser("remote", help="Inspect a service or failed units on a remote host via SSH.")
+    p_rem.add_argument("unit", nargs="?", default="")
+    p_rem.add_argument("--host", default=os.getenv("ORCH_REMOTE_HOST", ""), help="SSH host (or set ORCH_REMOTE_HOST).")
 
     p_cmd = sub.add_parser("cmd", help="Run a noisy command and return filtered digest + raw log path.")
     p_cmd.add_argument("--timeout", type=int, default=120)
@@ -1758,7 +1764,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ori.add_argument("--refresh", action="store_true", help="Force skeleton rebuild.")
 
     p_warm = sub.add_parser("warm", help="Pre-warm local repo_intel skeletons for all active git repos.")
-    p_warm.add_argument("--dir", default="/home/john/1_Projects")
+    p_warm.add_argument("--dir", default=DEFAULT_PROJECTS_DIR)
 
     sub.add_parser("eval", help="Benchmark live Ornith recall, guardrails, latency, and compression.")
 
@@ -1802,14 +1808,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.refresh:
             refresh_local_skeleton(args.repo)
         card = build_repo_state_card(args.repo) or EvidenceCard(title="Repo State", summary="Not a git repository.")
-    elif args.cmd == "moonveil":
+    elif args.cmd == "remote":
+        host = (args.host or "").strip()
+        if not host or not SAFE_HOST_RE.match(host):
+            print("Error: pass a valid --host <ssh-host> or set ORCH_REMOTE_HOST.", file=sys.stderr)
+            return 2
         if args.unit:
-            card = collect_service_card(args.unit, remote_host="moonveil", use_ornith=use_ornith)
+            card = collect_service_card(args.unit, remote_host=host, use_ornith=use_ornith)
         else:
             t0 = time.monotonic()
             remote = "systemctl --user --failed --no-pager --no-legend; echo '---SYS---'; systemctl --failed --no-pager --no-legend; echo '---COREDUMP---'; coredumpctl list --since '2 hours ago' --no-pager 2>/dev/null || true"
-            res = _execute_probes([("moonveil_failed", ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "moonveil", remote], None, 6.0)])
-            card = _build_card_from_probes("Moonveil Failed Units & Coredumps", "moonveil", res, t0, use_ornith=use_ornith)
+            res = _execute_probes([("remote_failed", ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", host, remote], None, 6.0)])
+            card = _build_card_from_probes(f"Remote Failed Units & Coredumps ({host})", host, res, t0, use_ornith=use_ornith)
     elif args.cmd == "cmd":
         cmd_list = list(args.argv)
         if cmd_list and cmd_list[0] == "--":

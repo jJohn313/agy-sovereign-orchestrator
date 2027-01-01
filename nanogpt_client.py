@@ -45,9 +45,10 @@ from sanitizer import fold_log_output
 DEFAULT_API_URL = "https://api.nano-gpt.com/api/v1/chat/completions"
 DEFAULT_KEY_FILE = Path.home() / ".config" / "agy" / "nanogpt.env"
 DEFAULT_STATE_FILE = Path.home() / ".cache" / "agy" / "nanogpt_state.json"
-DEFAULT_SKILLS_DIRS: List[Path] = [
-    Path.home() / ".gemini" / "skills",
-    Path.home() / ".gemini" / "config" / "plugins" / "ponytail" / "skills",
+DEFAULT_SKILLS_DIRS: List[Path] = [Path.home() / ".gemini" / "skills"] + [
+    Path(os.path.expanduser(d.strip()))
+    for d in os.getenv("ORCH_EXTRA_SKILL_DIRS", "").split(":")
+    if d.strip()
 ]
 
 TRANSIENT_COOLDOWN_SEC = 30.0

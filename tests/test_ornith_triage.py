@@ -209,7 +209,7 @@ class TestGuardsAndFailOpen(unittest.TestCase):
 
     def test_unreachable_or_crashing_ornith_fails_open(self):
         def _boom(_s, _u):
-            raise ConnectionError("Moonveil unreachable")
+            raise ConnectionError("SLM unreachable")
 
         summary, backend, rejected, _ = ot._summarize_with_ornith(
             "Crash",

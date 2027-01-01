@@ -49,7 +49,7 @@ class TestBashGuard(unittest.TestCase):
     def test_bare_ssh_vs_remote_command(self):
         # Blocked
         blocked_ssh = [
-            "ssh acer-server",
+            "ssh remote-host",
             "ssh user@host",
             "ssh -p 22 host",
             "ssh -i key.pem -o StrictHostKeyChecking=no host"
@@ -61,7 +61,7 @@ class TestBashGuard(unittest.TestCase):
 
         # Permitted
         allowed_ssh = [
-            "ssh acer-server \"ls -la\"",
+            "ssh remote-host \"ls -la\"",
             "ssh user@host 'cat /etc/os-release'",
             "ssh -p 22 host uptime",
             "ssh host 'bash -s' << 'EOF'\necho ok\nEOF"

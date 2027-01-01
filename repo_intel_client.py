@@ -19,12 +19,12 @@ from typing import Dict, Any, List, Optional, Set
 logger = logging.getLogger("agy.repo_intel")
 
 CACHE_DIR = Path(os.path.expanduser("~/.cache/agy/repo_intel"))
-MOONVEIL_INTEL_URL = "http://192.168.178.67:8083/data/repo_intel"
+REMOTE_INTEL_URL = os.getenv("ORCH_INTEL_URL", "").strip().rstrip("/")
 CACHE_TTL_SEC = 3600  # 1 hour local cache
 
 
 class RepoIntelClient:
-    """Fetches pre-computed Moonveil AST skeletons or generates lightweight local AST outlines."""
+    """Fetches optional pre-computed HTTP AST skeletons or generates lightweight local AST outlines."""
 
     @staticmethod
     def get_repo_name(cwd: str) -> str:
@@ -98,7 +98,7 @@ class RepoIntelClient:
 
     @classmethod
     def fetch_skeleton(cls, repo_name: str) -> Optional[Dict[str, Any]]:
-        """Fetches pre-computed skeleton from Moonveil or local cache."""
+        """Fetches pre-computed skeleton from optional HTTP endpoint or local cache."""
         import tempfile
         import urllib.parse
 
@@ -123,8 +123,11 @@ class RepoIntelClient:
         if time.monotonic() - last_fail < 60.0:
             return None
 
-        # Attempt fetch from Moonveil over LAN
-        url = f"{MOONVEIL_INTEL_URL}/{safe_name}/skeleton.json"
+        if not REMOTE_INTEL_URL:
+            return None
+
+        # Attempt fetch from configured optional HTTP skeleton endpoint
+        url = f"{REMOTE_INTEL_URL}/{safe_name}/skeleton.json"
         tmp_path = None
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Agy-Orchestrator-Intel/1.0"})
@@ -140,7 +143,7 @@ class RepoIntelClient:
                     tmp_path = tf.name
                 os.replace(tmp_path, local_cache_file)
                 cls._FAILED_FETCH_CACHE.pop(repo_name, None)
-                logger.info("Retrieved fresh skeleton for %s from Moonveil", repo_name)
+                logger.info("Retrieved fresh skeleton for %s from remote intel endpoint", repo_name)
                 return data
         except Exception:
             if tmp_path and os.path.exists(tmp_path):
@@ -154,7 +157,7 @@ class RepoIntelClient:
 
     @classmethod
     def format_repo_overview(cls, cwd: str) -> str:
-        """Returns a compact 1-line God-Node orientation header when Moonveil/cached intel exists."""
+        """Returns a compact 1-line God-Node orientation header when cached/remote intel exists."""
         repo_name = cls.get_repo_name(cwd)
         if not repo_name or repo_name == "unknown":
             return ""

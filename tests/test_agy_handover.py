@@ -56,11 +56,11 @@ class TestAgyHandover(unittest.TestCase):
 
     def test_build_ssh_command_is_safe_and_base64_encoded(self):
         script = "print('hi'); x = (1 + 2)\n"
-        cmd = ah._build_ssh_command("moonveil", script)
+        cmd = ah._build_ssh_command("slm-host", script)
         self.assertEqual(cmd[0], "ssh")
         self.assertIn("-T", cmd)
         self.assertIn("--", cmd)
-        self.assertEqual(cmd[-2], "moonveil")
+        self.assertEqual(cmd[-2], "slm-host")
         self.assertIn("base64.b64decode", cmd[-1])
         # Verify payload decodes back byte-for-byte
         b64 = cmd[-1].split("'")[1]

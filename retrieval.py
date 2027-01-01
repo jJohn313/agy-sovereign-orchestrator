@@ -757,7 +757,7 @@ class Mem0Retriever:
     """Vector search over Mem0 agent memory store."""
 
     def __init__(self, user_id: Optional[str] = None, threshold: float = DEFAULT_SIMILARITY_THRESHOLD):
-        self.user_id = user_id or os.getenv("MEM0_USER", "john")
+        self.user_id = user_id or os.getenv("MEM0_USER", "default")
         self.threshold = threshold
         self._memory = None
 
@@ -768,7 +768,7 @@ class Mem0Retriever:
 
     def search(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
         """
-        Query user memory vector store (prefers Moonveil HTTP hub + offline outbox).
+        Query user memory vector store (prefers optional HTTP hub + offline outbox).
         Filters strictly by cosine similarity >= threshold.
         """
         hub_client = None

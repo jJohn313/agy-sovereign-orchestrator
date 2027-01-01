@@ -23,7 +23,7 @@ This document summarizes the orchestrator's security posture grouped by trust bo
 
 ## 3. SSRF, Secret Handling & File Boundaries
 
-- **Endpoint allowlist & redirect blocking (`ornith_client.py`):** `_is_allowed_llm_url` restricts scheme and host (configurable via `MOONVEIL_ALLOWED_HOSTS`), and `_NoRedirectHandler` blocks HTTP redirects to prevent SSRF pivots.
+- **Endpoint allowlist & redirect blocking (`ornith_client.py`):** `_is_allowed_llm_url` restricts scheme and host (configurable via `ORCH_ALLOWED_HOSTS`), and `_NoRedirectHandler` blocks HTTP redirects to prevent SSRF pivots.
 - **Cooldown isolation (`ornith_client.py`):** cross-process cooldown state (`~/.cache/agy/ornith_cooldown.json`) updates atomically, handles `JSONDecodeError` separately, and does **not** poison the shared cooldown on a single short `TimeoutError`.
 - **Secret redaction before truncation (`agy_handover.py`, `nanogpt_client.py`):** redaction runs *before* slicing text so partially clipped tokens do not slip past regex patterns. `nanogpt_client.py` redacts both user input and `system_prompt` (`<=16k`).
 - **Outside-repo file guard (`nanogpt_client.py`):** `--allow-outside-repo` enforces a sensitive-directory/filename denylist (`~/.ssh`, `~/.config/agy`, `*.pem`, `*.key`, `.env*`, `id_*`) and caps file reads at `256 KiB`.

@@ -228,7 +228,7 @@ class OrchestratorDaemon:
                     logger.error("SkillRouter init failed: %s", e)
                     self._skill_router = None
 
-            # Primary: self-hosted Ornith-1.5-9B on Moonveil (0 MB Moonlight VRAM)
+            # Primary: optional self-hosted OpenAI-compatible SLM (0 MB local VRAM)
             pb_names: List[str] = []
             try:
                 from skill_router import PLAYBOOKS
