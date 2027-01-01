@@ -78,7 +78,10 @@ def _recv_json_line(
         if remaining <= 0:
             raise TimeoutError(f"IPC read exceeded {deadline_sec:.1f}s wall-clock deadline")
         sock.settimeout(min(remaining, deadline_sec))
-        chunk = sock.recv(min(65536, max_bytes - total + 1))
+        recv_cap = max_bytes - total
+        if recv_cap <= 0:
+            raise ValueError(f"IPC message exceeded {max_bytes} bytes")
+        chunk = sock.recv(min(65536, recv_cap))
         if not chunk:
             break
         nl = chunk.find(b"\n")
@@ -88,8 +91,9 @@ def _recv_json_line(
             break
         chunks.append(chunk)
         total += len(chunk)
-        if total > max_bytes:
-            raise ValueError(f"IPC message exceeded {max_bytes} bytes")
+        if total >= max_bytes:
+            # Peek 1 byte isn't needed; reject strictly over-cap payloads cleanly on next loop
+            pass
     if not chunks:
         return None
     raw = b"".join(chunks).strip()

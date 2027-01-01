@@ -54,7 +54,7 @@ TRANSIENT_COOLDOWN_SEC = 30.0
 AUTH_QUOTA_COOLDOWN_SEC = 300.0
 DEFAULT_TIMEOUT_SEC = 90.0
 DEFAULT_MAX_TOKENS = 16384
-MAX_INPUT_CHARS = 120_000
+MAX_INPUT_CHARS = 400_000
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
@@ -428,16 +428,29 @@ class NanoGPTClient:
             _atomic_write_json(self.state_file, {"disabled_until": 0.0, "reason": "", "updated_at": self._now()})
 
     def status(self) -> Dict[str, Any]:
-        key = load_api_key(self.key_file)
+        key_err = ""
+        try:
+            key = load_api_key(self.key_file)
+        except PermissionError as exc:
+            key = ""
+            key_err = str(exc)
         rem = self.cooldown_remaining()
         state = self._read_state()
+        if key_err:
+            st = "insecure_key"
+        elif rem > 0:
+            st = "cooldown"
+        elif key:
+            st = "ready"
+        else:
+            st = "missing_key"
         return {
-            "status": "cooldown" if rem > 0 else ("ready" if key else "missing_key"),
+            "status": st,
             "key_configured": bool(key),
             "key_file": str(self.key_file),
             "api_url": self.api_url,
             "cooldown_remaining_sec": round(rem, 1),
-            "last_error": state.get("reason", "") if rem > 0 else "",
+            "last_error": key_err or (state.get("reason", "") if rem > 0 else ""),
             "tiers": TIER_MODELS,
         }
 
@@ -452,7 +465,14 @@ class NanoGPTClient:
         keep_thinking: bool = False,
         ignore_cooldown: bool = False,
     ) -> Dict[str, Any]:
-        key = load_api_key(self.key_file)
+        try:
+            key = load_api_key(self.key_file)
+        except PermissionError as exc:
+            return {
+                "status": "unavailable",
+                "fallback": "parent_orchestrator",
+                "reason": str(exc),
+            }
         if not key:
             return {
                 "status": "unavailable",
@@ -636,7 +656,12 @@ def collect_context(
 
     combined = "\n\n".join(sections).strip()
     if len(combined) > max_chars:
-        combined = combined[:max_chars] + f"\n\n... [Truncated at {max_chars} chars to protect weekly input quota]"
+        print(
+            f"[nanogpt-sub warning] Context truncated from {len(combined)} to {max_chars} chars "
+            "(increase --max-input-chars or narrow --file list to avoid clipping).",
+            file=sys.stderr,
+        )
+        combined = combined[:max_chars] + f"\n\n... [Truncated at {max_chars} chars from {len(combined)} chars]"
     return combined
 
 
@@ -957,6 +982,7 @@ def build_plan(
         "Rules:\n"
         "- Use ONLY exact skill names from the live catalog.\n"
         "- 1 or 2 focused complementary skills per worker (never dump all skills into one).\n"
+        "- Each worker MUST use a DISTINCT primary skill (do NOT repeat the same primary skill across workers).\n"
         f"- Spread across distinct tiers ({tier_hint}) for model-family diversity.\n"
         "- Infer unmentioned axes from the touched files & signals.\n"
         f"- Exclude tiers: {sorted(excluded) if excluded else 'none'}.\n"
@@ -1118,9 +1144,13 @@ def run_plan(
         reduce_sys = (
             "You are a senior engineering reducer synthesizing multiple parallel audit reports "
             "into ONE sharp, deduplicated action plan. Preserve exact file/symbol/line citations. "
-            "Output sections: 1) Critical/High (merged & ranked), 2) Medium, 3) Low/Quick Wins, "
-            "4) Cross-model consensus & disagreements, 5) Suggested fix order. Never invent findings "
-            "not present in the worker reports."
+            "Never invent or inflate findings — if an area looks clean or already fixed, say so explicitly "
+            "rather than manufacturing nits. Output sections:\n"
+            "1) Critical/High (ranked, max 10)\n"
+            "2) Medium (ranked, max 10)\n"
+            "3) Low/Quick Wins (ONLY items NOT already listed in Sections 1 or 2)\n"
+            "4) Disagreements, Unverified Scope Gaps & Clean Areas (do NOT re-list agreed single-worker items)\n"
+            "5) Suggested fix order (short)."
         )
         reduce_text = redact_secrets(combined_reports[: max_input_chars * 2])
         _, r_models = resolve_model_chain(tier="reduce")

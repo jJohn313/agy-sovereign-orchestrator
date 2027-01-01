@@ -273,11 +273,20 @@ class TestNanoGPTClient(unittest.TestCase):
         self.assertEqual(fail_res["fallback"], "parent_orchestrator")
 
     def test_hardening_key_mode_and_repo_containment(self):
+        self.assertGreaterEqual(ng.MAX_INPUT_CHARS, 400_000)
+
         insecure = self.root / "bad.env"
         insecure.write_text("NANOGPT_API_KEY=sk-secret\n", encoding="utf-8")
         os.chmod(insecure, 0o644)
         with self.assertRaises(PermissionError):
             ng.load_api_key(insecure)
+
+        c = ng.NanoGPTClient(key_file=insecure, state_file=self.state_file)
+        st = c.status()
+        self.assertEqual(st["status"], "insecure_key")
+        res = c.chat("sys", "hi", ["model-a"])
+        self.assertEqual(res["status"], "unavailable")
+        self.assertEqual(res["fallback"], "parent_orchestrator")
 
         repo_dir = self.root / "repo"
         repo_dir.mkdir()
