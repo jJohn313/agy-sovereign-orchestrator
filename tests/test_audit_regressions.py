@@ -294,8 +294,12 @@ class TestAuditRegressions(unittest.TestCase):
 
     def test_ornith_primary_fallback_and_cooldown(self):
         import urllib.error
+        import tempfile, os
+        import ornith_client as oc
         client = OrnithClient(url="http://127.0.0.1:9/v1/chat/completions", key_file="/nonexistent")
-        with patch("ornith_client.urllib.request.urlopen", side_effect=urllib.error.URLError("down")) as m_open:
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(oc, "COOLDOWN_PATH", os.path.join(td, "cd.json")), \
+             patch.object(oc._NO_REDIRECT_OPENER, "open", side_effect=urllib.error.URLError("down")) as m_open:
             self.assertIsNone(client.pre_turn("git status"))
             # Cooldown skips network call immediately on second call
             self.assertIsNone(client.pre_turn("git status"))

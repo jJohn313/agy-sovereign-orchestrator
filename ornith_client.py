@@ -11,8 +11,33 @@ import json
 import logging
 import os
 import time
+import stat
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
+
+_DEFAULT_ALLOWED_HOSTS = {"192.168.178.67", "localhost", "127.0.0.1", "::1"}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _is_allowed_llm_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").lower()
+        extra = {h.strip().lower() for h in os.getenv("MOONVEIL_ALLOWED_HOSTS", "").split(",") if h.strip()}
+        return host in (_DEFAULT_ALLOWED_HOSTS | extra)
+    except Exception:
+        return False
 from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("agy.ornith_client")
@@ -84,8 +109,46 @@ def _strip_json_fences(text: str) -> str:
     return clean
 
 
+COOLDOWN_PATH = os.path.expanduser("~/.cache/agy/ornith_cooldown.json")
+
+
+def _load_persisted_cooldown() -> float:
+    try:
+        if os.path.isfile(COOLDOWN_PATH):
+            with open(COOLDOWN_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            until = float(data.get("disabled_until", 0.0))
+            return until if until > time.time() else 0.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _save_persisted_cooldown(until_wall: float) -> None:
+    try:
+        d = os.path.dirname(COOLDOWN_PATH)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".ornith_cd_", dir=d)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                json.dump({"disabled_until": until_wall}, f)
+            os.replace(tmp, COOLDOWN_PATH)
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except Exception:
+        pass
+
+
 class OrnithClient:
-    """Thin HTTP client for Moonveil's Ornith-1.5-9B with cooldown circuit breaker."""
+    """Thin HTTP client for Moonveil's Ornith-1.5-9B with cross-process cooldown circuit breaker."""
 
     def __init__(
         self,
@@ -103,6 +166,19 @@ class OrnithClient:
         self.last_error: Optional[str] = None
         self.last_latency_ms: int = 0
 
+    def _cooldown_remaining(self) -> float:
+        now_m = time.monotonic()
+        rem_mem = self._disabled_until - now_m
+        if rem_mem > 0:
+            return rem_mem
+        until_w = _load_persisted_cooldown()
+        rem_disk = until_w - time.time()
+        return rem_disk if rem_disk > 0 else 0.0
+
+    def _trip_cooldown(self, seconds: float) -> None:
+        self._disabled_until = time.monotonic() + seconds
+        _save_persisted_cooldown(time.time() + seconds)
+
     @property
     def enabled(self) -> bool:
         mode = os.getenv("ORCH_PRIMARY_BACKEND", "ornith").strip().lower()
@@ -115,21 +191,36 @@ class OrnithClient:
         if self._cached_key is None:
             try:
                 if os.path.isfile(self.key_file):
-                    with open(self.key_file, "r", encoding="utf-8") as f:
-                        self._cached_key = f.read().strip()
+                    st = os.lstat(self.key_file)
+                    if stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o077):
+                        logger.warning("Ornith key file %s has unsafe mode/symlink; refusing to read.", self.key_file)
+                        self._cached_key = ""
+                    else:
+                        with open(self.key_file, "r", encoding="utf-8") as f:
+                            self._cached_key = f.read().strip()
                 else:
                     self._cached_key = ""
             except OSError:
                 self._cached_key = ""
         return self._cached_key
 
-    def _chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 64) -> Optional[str]:
+    def _chat(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 64,
+        max_input_chars: int = 1200,
+    ) -> Optional[str]:
         if not self.enabled:
             self.last_error = "disabled"
             return None
-        rem = self._disabled_until - time.monotonic()
+        rem = self._cooldown_remaining()
         if rem > 0:
             self.last_error = f"cooldown ({rem:.0f}s left)"
+            return None
+        if not _is_allowed_llm_url(self.url):
+            self.last_error = "disallowed url"
+            logger.warning("Ornith URL rejected by allowlist: %s", self.url)
             return None
 
         t0 = time.monotonic()
@@ -143,8 +234,8 @@ class OrnithClient:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt[:1200]},
+                {"role": "system", "content": system_prompt[:4000]},
+                {"role": "user", "content": user_prompt[:max_input_chars]},
             ],
             "max_tokens": max_tokens,
             "temperature": 0.0,
@@ -158,7 +249,7 @@ class OrnithClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             self.last_latency_ms = int((time.monotonic() - t0) * 1000)
             choices = data.get("choices") or []
@@ -169,17 +260,34 @@ class OrnithClient:
         except urllib.error.HTTPError as e:
             self.last_latency_ms = int((time.monotonic() - t0) * 1000)
             if e.code in (401, 403):
-                self._disabled_until = time.monotonic() + AUTH_COOLDOWN_SEC
+                self._trip_cooldown(AUTH_COOLDOWN_SEC)
                 self.last_error = f"HTTP {e.code} auth"
                 logger.warning("Ornith auth failed (HTTP %d); falling back to DeBERTa for %.0fs.", e.code, AUTH_COOLDOWN_SEC)
             else:
-                self._disabled_until = time.monotonic() + TRANSIENT_COOLDOWN_SEC
+                self._trip_cooldown(TRANSIENT_COOLDOWN_SEC)
                 self.last_error = f"HTTP {e.code}"
                 logger.warning("Ornith HTTP %d; falling back to DeBERTa for %.0fs.", e.code, TRANSIENT_COOLDOWN_SEC)
             return None
-        except Exception as e:
+        except json.JSONDecodeError as e:
             self.last_latency_ms = int((time.monotonic() - t0) * 1000)
-            self._disabled_until = time.monotonic() + TRANSIENT_COOLDOWN_SEC
+            self.last_error = f"bad json: {e}"[:120]
+            return None
+        except TimeoutError as e:
+            # Do NOT poison the shared disk cooldown on a single short client-side timeout
+            # (e.g. a 2.2s PreInvocation call); longer 6.0s CLI calls may still succeed.
+            self.last_latency_ms = int((time.monotonic() - t0) * 1000)
+            self.last_error = f"TimeoutError: {e}"[:120]
+            logger.warning("Ornith request timed out (%.1fs); skipping shared cooldown.", self.timeout)
+            return None
+        except Exception as e:
+            # Also skip shared cooldown if URLError wraps a socket timeout
+            if isinstance(getattr(e, "reason", None), TimeoutError):
+                self.last_latency_ms = int((time.monotonic() - t0) * 1000)
+                self.last_error = f"TimeoutError: {e}"[:120]
+                logger.warning("Ornith request timed out (%.1fs); skipping shared cooldown.", self.timeout)
+                return None
+            self.last_latency_ms = int((time.monotonic() - t0) * 1000)
+            self._trip_cooldown(TRANSIENT_COOLDOWN_SEC)
             self.last_error = f"{type(e).__name__}: {e}"[:120]
             logger.warning("Ornith unreachable (%s); falling back to DeBERTa for %.0fs.", type(e).__name__, TRANSIENT_COOLDOWN_SEC)
             return None
@@ -237,8 +345,8 @@ class OrnithClient:
         verdict = raw.lower().strip().strip(".\"'`")
         if verdict in ("supersede", "duplicate", "keep_both"):
             return verdict
-        for token in ("keep_both", "supersede", "duplicate"):
-            if token in verdict:
-                return token
+        hits = [t for t in ("keep_both", "supersede", "duplicate") if t in verdict]
+        if len(hits) == 1:
+            return hits[0]
         logger.debug("Ornith compare_memory unexpected verdict: %r", raw[:80])
         return None

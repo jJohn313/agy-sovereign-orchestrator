@@ -8,6 +8,8 @@ runs targeted vector retrieval (Mem0 + codebase), and injects dynamic directives
 
 import sys
 import os
+import concurrent.futures
+import fcntl
 import json
 import re
 import subprocess
@@ -31,10 +33,36 @@ MEM0_BYPASS_TAGS = (
 )
 
 
+_MEM0_BYPASS_RE = re.compile(
+    r"(?:^\s*\[?\s*(?:mem0_bypass|zero_persistence|mem0 bypass|zero persistence|do not log this session)\s*\]?\s*[:.]?\s*$|"
+    r"\[(?:mem0_bypass|zero_persistence)\])",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def is_mem0_bypass(prompt: str) -> bool:
-    """Check whether the user prompt explicitly opted out of Mem0 persistence."""
-    prompt_lower = (prompt or "").lower()
-    return any(tag in prompt_lower for tag in MEM0_BYPASS_TAGS)
+    """Check whether the user prompt explicitly opted out of Mem0 persistence (anchored, not arbitrary substring)."""
+    return bool(prompt and _MEM0_BYPASS_RE.search(prompt))
+
+
+def _is_safe_transcript_path(transcript_path: str) -> bool:
+    """Confine transcriptPath reads to uid-owned .jsonl files under known AGY or temp roots."""
+    if not transcript_path or not isinstance(transcript_path, str):
+        return False
+    try:
+        real = os.path.realpath(transcript_path)
+        if not real.endswith(".jsonl"):
+            return False
+        st = os.lstat(real)
+        if st.st_uid != os.getuid():
+            return False
+        allowed_roots = (
+            os.path.realpath(os.path.expanduser("~/.gemini")),
+            os.path.realpath(tempfile.gettempdir()),
+        )
+        return any(real == r or real.startswith(r + os.sep) for r in allowed_roots)
+    except OSError:
+        return False
 
 
 def extract_user_request(raw_text: str) -> str:
@@ -62,16 +90,37 @@ def read_transcript_tail_lines(transcript_path: str, tail_bytes: int = 262144):
     return chunk.decode("utf-8", errors="ignore").splitlines()
 
 
+def _is_fresh_user_turn(transcript_path: str) -> bool:
+    """Return True only when the latest transcript record is a fresh USER_INPUT (not a tool-result resume)."""
+    if not _is_safe_transcript_path(transcript_path) or not os.path.exists(transcript_path):
+        return False
+    try:
+        for line in reversed(read_transcript_tail_lines(transcript_path, tail_bytes=65536)):
+            s = line.strip()
+            if not s:
+                continue
+            data = json.loads(s)
+            if isinstance(data, dict):
+                return data.get("type") == "USER_INPUT"
+            return False
+    except Exception:
+        return False
+    return False
+
+
 def get_latest_user_prompt(transcript_path: str) -> str:
-    """Read backwards from transcript to find the latest USER_INPUT."""
-    if not transcript_path or not os.path.exists(transcript_path):
+    """Read backwards from transcript to find the latest USER_INPUT (confined + capped)."""
+    if not _is_safe_transcript_path(transcript_path) or not os.path.exists(transcript_path):
         return ""
     try:
-        for lines_fn in (
-            lambda: read_transcript_tail_lines(transcript_path),
-            lambda: open(transcript_path, "r", encoding="utf-8", errors="ignore").read().splitlines(),
-        ):
-            for line in reversed(lines_fn()):
+        max_bytes = 4 * 1024 * 1024
+        size = os.path.getsize(transcript_path)
+        for is_tail in (True, False):
+            if is_tail:
+                lines = read_transcript_tail_lines(transcript_path)
+            else:
+                lines = read_transcript_tail_lines(transcript_path, tail_bytes=max_bytes)
+            for line in reversed(lines):
                 line = line.strip()
                 if not line or '"USER_INPUT"' not in line:
                     continue
@@ -81,7 +130,7 @@ def get_latest_user_prompt(transcript_path: str) -> str:
                         return extract_user_request(data.get("content", ""))
                 except Exception:
                     continue
-            if os.path.getsize(transcript_path) <= 262144:
+            if size <= 262144:
                 break
     except Exception:
         pass
@@ -110,7 +159,7 @@ def _parse_iso_ts(raw_ts: str):
 
 def read_last_model_state(transcript_path: str):
     """Return latest PLANNER_RESPONSE token/time/model metadata from transcript tail."""
-    if not transcript_path or not os.path.exists(transcript_path):
+    if not _is_safe_transcript_path(transcript_path) or not os.path.exists(transcript_path):
         return None
     try:
         file_size = os.path.getsize(transcript_path)
@@ -205,65 +254,81 @@ def _check_kv_guard(
         return None
 
     conv_key = str(payload.get("conversationId") or transcript_path)
-    state = {}
+    state_dir = os.path.dirname(os.path.abspath(state_path))
+    lock_fd = None
     try:
-        if os.path.exists(state_path):
-            with open(state_path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    state = loaded
-    except Exception:
-        state = {}
-
-    def _safe_ts(val) -> float:
-        try:
-            return float(val or 0.0)
-        except (TypeError, ValueError):
-            return 0.0
-
-    entry = state.get(conv_key)
-    if (
-        isinstance(entry, dict)
-        and entry.get("step_index") == last["step_index"]
-        and entry.get("reason") == reason
-        and (now - _safe_ts(entry.get("warned_at"))) <= KV_GRACE_SECONDS
-    ):
-        return None
-
-    state[conv_key] = {
-        "step_index": last["step_index"],
-        "reason": reason,
-        "warned_at": now,
-    }
-    try:
-        os.makedirs(os.path.dirname(os.path.abspath(state_path)), exist_ok=True)
-        # Keep state file tiny and resilient to malformed entries
-        clean_state = {k: v for k, v in state.items() if isinstance(v, dict)}
-        if len(clean_state) > 200:
-            newest = sorted(
-                clean_state.items(),
-                key=lambda kv: _safe_ts(kv[1].get("warned_at")),
-                reverse=True,
-            )[:100]
-            clean_state = dict(newest)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(state_path)), prefix=".kv_guard_")
-        handed_off = False
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                handed_off = True
-                json.dump(clean_state, f)
-            os.replace(tmp, state_path)
-        except Exception:
-            if not handed_off:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        lfd = os.open(os.path.join(state_dir, ".kv_guard.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        lock_fd = os.fdopen(lfd, "a+")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
     except Exception:
         pass
+
+    try:
+        state = {}
+        try:
+            if os.path.exists(state_path):
+                with open(state_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        state = loaded
+        except Exception:
+            state = {}
+
+        def _safe_ts(val) -> float:
+            try:
+                return float(val or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        entry = state.get(conv_key)
+        if (
+            isinstance(entry, dict)
+            and entry.get("step_index") == last["step_index"]
+            and entry.get("reason") == reason
+            and (now - _safe_ts(entry.get("warned_at"))) <= KV_GRACE_SECONDS
+        ):
+            return None
+
+        state[conv_key] = {
+            "step_index": last["step_index"],
+            "reason": reason,
+            "warned_at": now,
+        }
+        try:
+            clean_state = {k: v for k, v in state.items() if isinstance(v, dict)}
+            if len(clean_state) > 200:
+                newest = sorted(
+                    clean_state.items(),
+                    key=lambda kv: _safe_ts(kv[1].get("warned_at")),
+                    reverse=True,
+                )[:100]
+                clean_state = dict(newest)
+            fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".kv_guard_")
+            handed_off = False
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    handed_off = True
+                    json.dump(clean_state, f)
+                os.replace(tmp, state_path)
+            except Exception:
+                if not handed_off:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        except Exception:
+            pass
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                lock_fd.close()
+            except Exception:
+                pass
 
     return {
         "injectSteps": [{"errorMessage": {"userMessage": msg}}],
@@ -400,6 +465,39 @@ def main():
         if skill_directive:
             directive_parts.append(skill_directive)
 
+        # Phase 2.7: Fail-open Local Auto-Triage (ONLY on fresh USER_INPUT with high-precision cues) & Repo State Card
+        try:
+            from ornith_triage import auto_triage_for_prompt, build_repo_state_card, is_diagnostic_prompt
+            fresh_turn = _is_fresh_user_turn(transcript_path)
+            want_triage = fresh_turn and is_diagnostic_prompt(user_prompt)
+            want_repo = fresh_turn and cb_gate > 0.5 and not pre_scope_text
+            if want_triage or want_repo:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+                try:
+                    f_triage = ex.submit(auto_triage_for_prompt, user_prompt, cwd) if want_triage else None
+                    f_repo = ex.submit(build_repo_state_card, cwd) if want_repo else None
+                    deadline = time.monotonic() + 4.0
+                    if f_triage is not None:
+                        try:
+                            rem = max(0.05, deadline - time.monotonic())
+                            triage_card = f_triage.result(timeout=rem)
+                            if triage_card is not None:
+                                directive_parts.append(triage_card.format_markdown())
+                        except Exception:
+                            directive_parts.append("[Auto-Triage] Timed out or unavailable; run `ornith-check crash` manually if needed.")
+                    if f_repo is not None:
+                        try:
+                            rem = max(0.05, deadline - time.monotonic())
+                            repo_card = f_repo.result(timeout=rem)
+                            if repo_card is not None:
+                                directive_parts.append(repo_card.format_markdown(max_signals=6))
+                        except Exception:
+                            pass
+                finally:
+                    ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
         # Detect Away / Headless / SSH Mode
         is_away = False
         away_reasons = []
@@ -436,21 +534,22 @@ def main():
             is_away = True
             away_reasons.append(f"Headless Away power-saving mode active ({flag_path})")
 
-        # 3. All DPMS monitors off
-        try:
-            res_dpms = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=2)
-            if res_dpms.returncode == 0 and res_dpms.stdout.strip():
-                mon_data = json.loads(res_dpms.stdout)
-                if mon_data and all(not m.get("dpmsStatus", True) for m in mon_data):
-                    is_away = True
-                    away_reasons.append("All Hyprland monitors powered off (DPMS off)")
-        except Exception:
-            pass
-
-        # 4. SSH session detected
+        # 3. SSH session detected (cheap env check before spawning hyprctl)
         if os.getenv("SSH_CONNECTION") or os.getenv("SSH_CLIENT") or os.getenv("SSH_TTY"):
             is_away = True
             away_reasons.append("Connected via remote SSH session")
+
+        # 4. All DPMS monitors off (skip subprocess if away is already detected)
+        if not is_away:
+            try:
+                res_dpms = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=2)
+                if res_dpms.returncode == 0 and res_dpms.stdout.strip():
+                    mon_data = json.loads(res_dpms.stdout)
+                    if mon_data and all(not m.get("dpmsStatus", True) for m in mon_data):
+                        is_away = True
+                        away_reasons.append("All Hyprland monitors powered off (DPMS off)")
+            except Exception:
+                pass
 
         if is_away:
             reasons_str = "; ".join(away_reasons)
@@ -472,7 +571,10 @@ def main():
             except Exception:
                 pass
 
-            thread_directive = f"3. An isolated Discord thread has been spawned for this session: Thread ID `{away_thread_id}`. Route updates via `/home/john/scripts/discord_voice_bot.py --channel {away_thread_id} --summary ...`\n" if away_thread_id else ""
+            safe_tid = str(away_thread_id).strip() if away_thread_id else ""
+            if not re.match(r"^\d{1,20}$", safe_tid):
+                safe_tid = ""
+            thread_directive = f"3. An isolated Discord thread has been spawned for this session: Thread ID `{safe_tid}`. Route updates via `/home/john/scripts/discord_voice_bot.py --channel {safe_tid} --summary ...`\n" if safe_tid else ""
 
             directive_parts.append(
                 f"[REMOTE / AWAY MODE DETECTED: {reasons_str}]\n"

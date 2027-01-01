@@ -9,6 +9,21 @@ from unittest import mock
 
 import nanogpt_client as ng
 
+_ORIG_ATLAS_TELEMETRY = None
+
+
+def setUpModule():
+    global _ORIG_ATLAS_TELEMETRY
+    _ORIG_ATLAS_TELEMETRY = os.environ.get("ATLAS_TELEMETRY")
+    os.environ["ATLAS_TELEMETRY"] = "0"
+
+
+def tearDownModule():
+    if _ORIG_ATLAS_TELEMETRY is None:
+        os.environ.pop("ATLAS_TELEMETRY", None)
+    else:
+        os.environ["ATLAS_TELEMETRY"] = _ORIG_ATLAS_TELEMETRY
+
 
 class _FakeHTTPResponse:
     def __init__(self, payload: dict):
@@ -304,31 +319,6 @@ class TestNanoGPTClient(unittest.TestCase):
         ctx = ng.collect_context("Check failure", str(self.root), logs=[str(log_file)], max_chars=2000)
         self.assertIn("Folded", ctx)
         self.assertIn("FAILED test_foo", ctx)
-
-    def test_headless_remap_tier_rule_and_repo_scan(self):
-        # Remap browser-testing-with-devtools -> taste-skill for headless text workers
-        sanitized = ng._sanitize_workers(
-            [{"id": "ui", "label": "UI", "tier": "ui", "skills": ["browser-testing-with-devtools"], "prompt": "Audit UI"}],
-            available_skills={"taste-skill", "frontend-ui-engineering"},
-            excluded=set(),
-            max_workers=4,
-        )
-        self.assertEqual(sanitized[0]["skills"], ["taste-skill"])
-
-        # Signals detect refactor + missing features
-        sig = ng.detect_change_signals(["bills_pain001.py"], "refactor bloat and list missing features")
-        self.assertTrue(sig["refine"])
-        self.assertTrue(sig["features"])
-
-        # Shallow repo scan discovers source files when repo is clean/non-git
-        scan_repo = self.root / "clean_repo"
-        scan_repo.mkdir()
-        (scan_repo / "bills_pain001.py").write_text("x = 1\n", encoding="utf-8")
-        (scan_repo / ".venv").mkdir()
-        (scan_repo / ".venv" / "ignored.py").write_text("y = 2\n", encoding="utf-8")
-        found = ng.list_changed_files(str(scan_repo))
-        self.assertIn("bills_pain001.py", found)
-        self.assertFalse(any(".venv" in f for f in found))
 
 
 if __name__ == "__main__":

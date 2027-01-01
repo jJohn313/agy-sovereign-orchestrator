@@ -15,21 +15,36 @@ if ORCH_DIR not in sys.path:
     sys.path.insert(0, ORCH_DIR)
 
 from daemon import DaemonClient
-from hook_pre_invocation import extract_user_request, is_mem0_bypass, read_transcript_tail_lines
+from hook_pre_invocation import _is_safe_transcript_path, extract_user_request, is_mem0_bypass, read_transcript_tail_lines
+import re
+
+_DURABLE_KW_RE = re.compile(
+    r"\b(?:remember|always|never|preference|rule|policy|config|architectural|invariant)\b",
+    re.IGNORECASE,
+)
 
 
 def inspect_recent_transcript(transcript_path: str):
-    """Extract latest prompt and chronological actions from transcript tail."""
-    if not transcript_path or not os.path.exists(transcript_path):
+    """Extract latest prompt and chronological actions from transcript tail (confined + capped at 4 MiB)."""
+    if not _is_safe_transcript_path(transcript_path) or not os.path.exists(transcript_path):
         return None, []
     try:
         file_size = os.path.getsize(transcript_path)
         for is_tail in (True, False):
-            lines = (
-                read_transcript_tail_lines(transcript_path)
-                if is_tail
-                else open(transcript_path, "r", encoding="utf-8", errors="ignore").read().splitlines()
-            )
+            if is_tail:
+                lines = read_transcript_tail_lines(transcript_path)
+            else:
+                max_bytes = 4 * 1024 * 1024
+                with open(transcript_path, "rb") as f:
+                    if file_size > max_bytes:
+                        f.seek(file_size - max_bytes)
+                        chunk = f.read()
+                        nl = chunk.find(b"\n")
+                        if nl != -1:
+                            chunk = chunk[nl + 1:]
+                    else:
+                        chunk = f.read()
+                lines = chunk.decode("utf-8", errors="ignore").splitlines()
             user_prompt = ""
             actions = []
             for line in reversed(lines):
@@ -127,9 +142,8 @@ def main():
             print("{}")
             return
 
-        # Check if durable memory filter is needed (when user prompt contains directive/remember/preference keywords)
-        keywords = ["remember", "always", "never", "preference", "rule", "policy", "config", "architectural", "invariant"]
-        if any(kw in user_prompt.lower() for kw in keywords):
+        # Check if durable memory filter is needed (word-boundary match avoids e.g. 'nevertheless')
+        if _DURABLE_KW_RE.search(user_prompt):
             client = DaemonClient()
             resp = client.send_request({
                 "action": "filter_post_turn",
@@ -140,7 +154,9 @@ def main():
             if resp and float(resp.get("is_durable_knowledge", 0.0)) > 0.85:
                 from post_turn_hook import PostTurnHook
                 hook = PostTurnHook()
-                hook._consolidate_and_commit_memory(f"User Directive: {user_prompt}")
+                clean_directive = user_prompt.strip().replace("User Directive:", "").strip()[:600]
+                if clean_directive:
+                    hook._consolidate_and_commit_memory(f"User Directive: {clean_directive}")
     except Exception:
         pass
 
@@ -150,6 +166,14 @@ def main():
             from post_turn_hook import PostTurnHook
             hook = PostTurnHook()
         hook.detect_changes_and_reindex(cwd=cwd)
+    except Exception:
+        pass
+
+    try:
+        # Debounced non-blocking local repo_intel skeleton refresh (max once / 10m per repo)
+        if any(a in ("edit_file", "write_file", "run_command") for a in actions):
+            from ornith_triage import maybe_refresh_repo_intel_async
+            maybe_refresh_repo_intel_async(cwd)
     except Exception:
         pass
 
