@@ -24,12 +24,11 @@ This document summarizes the orchestrator's security posture grouped by trust bo
 ## 3. SSRF, Secret Handling & File Boundaries
 
 - **Endpoint allowlist & redirect blocking (`ornith_client.py`):** `_is_allowed_llm_url` restricts scheme and host (configurable via `ORCH_ALLOWED_HOSTS`), and `_NoRedirectHandler` blocks HTTP redirects to prevent SSRF pivots.
-- **Cooldown isolation (`ornith_client.py`):** cross-process cooldown state (`~/.cache/agy/ornith_cooldown.json`) updates atomically, handles `JSONDecodeError` separately, and does **not** poison the shared cooldown on a single short `TimeoutError`.
 - **Secret redaction before truncation (`agy_handover.py`, `nanogpt_client.py`):** redaction runs *before* slicing text so partially clipped tokens do not slip past regex patterns. `nanogpt_client.py` redacts both user input and `system_prompt` (`<=16k`).
 - **Outside-repo file guard (`nanogpt_client.py`):** `--allow-outside-repo` enforces a sensitive-directory/filename denylist (`~/.ssh`, `~/.config/agy`, `*.pem`, `*.key`, `.env*`, `id_*`) and caps file reads at `256 KiB`.
 - **Plan-file sanitization (`nanogpt_client.py`):** payloads loaded via `--plan-file` pass through `_sanitize_workers()` before execution.
 - **Transcript path confinement (`hook_pre_invocation.py`, `hook_post_invocation.py`):** `_is_safe_transcript_path` validates every transcript read (`get_latest_user_prompt`, `_is_fresh_user_turn`, `read_last_model_state`, `inspect_recent_transcript`) with `4 MiB` tail fallback caps.
-- **Semantic lookup confinement (`ornith_triage.py`):** fallback `sem-find --` invocations confine results to the configured projects root.
+- **Semantic lookup confinement (`ornith_triage.py`):** optional external `sem-find --` fallback invocations confine results to the configured projects root.
 
 ## 4. Parsing, Integrity & Anti-Hallucination
 
@@ -44,8 +43,9 @@ This document summarizes the orchestrator's security posture grouped by trust bo
 - **MCP installer validation (`mcp_installer.py`):** restricts packages strictly to `@modelcontextprotocol/[a-z0-9-]+`, requires a valid JSON-RPC `result` object from a handshake check (with process-group timeout kill), and writes `mcps.json` atomically under `flock`.
 - **Strict input validation (`hook_pre_invocation.py`, `hook_post_invocation.py`):** anchored `is_mem0_bypass`, `^\d{1,20}$` validation for `away_thread_id`, and word-boundary durable-memory regex with prefix stripping and a `600`-char cap before committing memories.
 
-## 5. Privacy & Zero-Persistence Controls
+## 5. Privacy, Telemetry Payload & Availability
 
-- Prompts containing `mem0_bypass`, `zero_persistence`, or `do not log this session` suppress both memory retrieval and post-turn durable memory commits.
-- Local telemetry (`ATLAS_TELEMETRY=1`) stays on-disk in `0600` JSONL (`2 MiB` rotation) and can be disabled cleanly with `ATLAS_TELEMETRY=0`.
-- Unit tests run fully isolated with mocked backends and `ATLAS_TELEMETRY=0` scoped inside test module fixtures so test runs never touch live state, SSH hosts, or external APIs.
+- **Zero-persistence pragmas:** prompts containing `mem0_bypass`, `zero_persistence`, or `do not log this session` suppress Mem0 retrieval and post-turn durable memory commits.
+- **Local telemetry payload (`ATLAS_TELEMETRY=1`):** writes to `~/.cache/agy/atlas_events.jsonl` (`0600`, `2 MiB` rotation) for **Atlas** (an optional local live-activity dashboard). **Payload includes prompt text snippets (`snippet`), `cwd`, and `transcript` path** in addition to timings and counts — and `hook_pre_invocation.py` emits before checking `mem0_bypass`. Set `ATLAS_TELEMETRY=0` if you do not want prompt snippets logged on disk.
+- **Fault & cooldown isolation (`ornith_client.py`):** cross-process cooldown state (`~/.cache/agy/ornith_cooldown.json`) updates atomically, handles `JSONDecodeError` separately, and does **not** poison the shared cooldown on a single short `TimeoutError`.
+- **Isolated test suite:** unit tests mock external backends and avoid live SSH hosts or APIs.

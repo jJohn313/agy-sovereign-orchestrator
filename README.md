@@ -23,11 +23,11 @@ You do not need the entire stack. Adopt one tier at a time — each layer fails 
 
 | Tier | Entry Point / Modules | Extra Models | Effort |
 |---|---|---|---|
-| **1 — Hooks & KV-Guard** *(MVP)* | `hook_pre_invocation.py`, `hook_post_invocation.py`, `schema_minifier.py`, `sanitizer.py`, `exec_tool.py` | None | Minutes |
+| **1 — Hooks, Safety & KV-Guard** *(MVP)* | `hook_pre_invocation.py`, `hook_post_invocation.py`, `schema_minifier.py`, `sanitizer.py`, `exec_tool.py`, `mcp_installer.py`, `telemetry.py` *(optional `post_turn_hook.py` for KV telemetry, pulls in `numpy`)* | None | Minutes |
 | **2 — Local SLM & Evidence Cards** | `ornith_client.py`, `ornith_triage.py` (`ornith-check`), `daemon.py`, `local_decision_engine.py`, `agy_handover.py` | 1 local SLM (or DeBERTa fallback) | ~1 hour |
-| **3 — Retrieval, Routing & Map-Reduce** | `retrieval.py`, `code_indexer.py`, `repo_intel_client.py`, `skill_router.py`, `fix_ledger.py`, `nanogpt_client.py`, `telemetry.py` | Local embeddings (+ optional remote worker) | Optional |
+| **3 — Standalone Loop, Retrieval & Optional Workers** | `orchestrator.py`, `retrieval.py`, `code_indexer.py`, `repo_intel_client.py`, `skill_router.py`, `fix_ledger.py`, `post_turn_hook.py`, `nanogpt_client.py` | Local embeddings (+ optional remote worker) | Optional |
 
-**Tier 1 is the minimum viable subset:** register the two lifecycle hooks in `~/.gemini/config/hooks.json` (with `ORCH_PRIMARY_BACKEND=off` and `ORCH_GATE_MODE=lite`) to get KV-cache protection, real hit/bust telemetry, and silent zero-signal turns without any local SLM or NLI weights (the daemon still fails open if absent). Note that `./install.sh` installs the full stack by default.
+**Tier 1 is the minimum viable subset:** register the two lifecycle hooks in `~/.gemini/config/hooks.json` (with `ORCH_PRIMARY_BACKEND=off` and `ORCH_GATE_MODE=lite`) to get KV-cache protection, silent zero-signal turns, and hardened shell/MCP checks without any local SLM or NLI weights (the daemon still fails open if absent). Real per-step `kv_cache_events` logging calls `record_real_kv_telemetry()` in `post_turn_hook.py`, which currently imports `numpy`-backed retrieval modules at top level. Note that `./install.sh` installs the full stack by default.
 
 ---
 
@@ -94,13 +94,13 @@ For self-hosted or remote SLM overrides, copy **[examples/profile.env.example](e
 ## Module Map
 
 **Tier 1 — Hooks, Safety & KV-Guard**
-`hook_pre_invocation.py` · `hook_post_invocation.py` · `schema_minifier.py` · `sanitizer.py` · `exec_tool.py` · `mcp_installer.py`
+`hook_pre_invocation.py` · `hook_post_invocation.py` · `schema_minifier.py` · `sanitizer.py` · `exec_tool.py` · `mcp_installer.py` · `telemetry.py`
 
 **Tier 2 — Local SLM, Evidence Cards & Daemon**
 `ornith_client.py` · `ornith_triage.py` (`ornith-check`) · `daemon.py` · `local_decision_engine.py` · `agy_handover.py`
 
-**Tier 3 — Retrieval, Routing & Optional Workers**
-`orchestrator.py` · `retrieval.py` · `code_indexer.py` · `repo_intel_client.py` · `ephemeral_scout.py` · `skill_router.py` · `fix_ledger.py` · `post_turn_hook.py` · `nanogpt_client.py` (`nanogpt-sub`) · `telemetry.py` · `meta_tools.py` · `agy_manager.py` · `jev_client.py`
+**Tier 3 — Standalone Loop, Retrieval & Optional Workers**
+`orchestrator.py` · `retrieval.py` · `code_indexer.py` · `repo_intel_client.py` · `ephemeral_scout.py` · `skill_router.py` · `fix_ledger.py` · `post_turn_hook.py` · `nanogpt_client.py` (`nanogpt-sub`) · `meta_tools.py` · `agy_manager.py` · `jev_client.py`
 
 ---
 
@@ -113,7 +113,7 @@ Key toggles in `~/.config/agy/env` (mode `0600`; full template in [examples/prof
 AGY_KV_GUARD="1"
 # UDS daemon idle exit & VRAM unload timeout in seconds
 AGY_IDLE_TIMEOUT="20"
-# Local JSONL telemetry bus (0 disables)
+# Local JSONL telemetry for optional Atlas activity viewer (0 disables; logs prompt snippets)
 ATLAS_TELEMETRY="1"
 # Optional OpenAI-compatible local SLM
 ORCH_LLM_URL="http://127.0.0.1:11434/v1/chat/completions"

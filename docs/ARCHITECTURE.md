@@ -8,7 +8,7 @@ The AGY Sovereign System-1 Orchestrator is a local-first gating, retrieval, skil
 |---|---|---|
 | **1 — Lifecycle Hooks (MVP)** | `hook_pre_invocation.py` / `hook_post_invocation.py` in `~/.gemini/config/hooks.json` | Silent zero-signal exit (`{"injectSteps": []}`), zero-token KV-cache guard, real `kv_cache_events` telemetry, error-anchored log folding, and shell/MCP safety. Zero extra models required. |
 | **2 — Local SLM & Evidence Daemon** | `ornith_triage.py` (`ornith-check`), `daemon.py`, `agy_handover.py` | Single-session UDS daemon, fail-open `EvidenceCard` diagnostics and repo orientation, zero-quota conversation handovers, and DeBERTa-v3-large NLI fallback. |
-| **3 — Standalone Loop & Retrieval** | `orchestrator.py`, `retrieval.py`, `nanogpt_client.py` | Full 4-phase loop with prefix-locked prompt assembly, append-only session tool scoping, hybrid `sqlite-vec` + BM25 search, AST skeletons, and optional Map-Reduce worker fan-out. |
+| **3 — Standalone Loop, Retrieval & Optional Workers** | `orchestrator.py`, `retrieval.py`, `nanogpt_client.py` | Full 4-phase loop with prefix-locked prompt assembly, append-only session tool scoping, hybrid `sqlite-vec` + BM25 search, AST skeletons, and optional Map-Reduce worker fan-out. |
 
 ## 2. Full Data Flow
 
@@ -61,7 +61,7 @@ All log triage, repository orientation, and diff bucketing unify around a single
 
 **CLI modes (`ornith-check`):**
 - `cmd --ask "<question>" -- <cmd>` and `file --ask "<question>" <log>`: negation-aware focus ranking (e.g. `ignore X and Y`), strips register/module dumps (`Modules linked in:`/`RIP:`/`Tainted:`), preserves `"working"` inside `"not working"`, skips echoed `$ cmd` lines, `max_tokens=320`, and extracts `"summary"` if JSON truncates.
-- `orient "<repo-or-tool>" --ask "<task>"` and `warm`: resolves repositories locally (exact names bypass skip-list; fuzzy skips archives/backups; single `sem-find --` fallback confined to projects root), auto-builds `~/.cache/agy/repo_intel/<repo>/skeleton.json`, ranks symbols and matching class methods by task keywords, grounds cited full paths against the skeleton, and reports branch, dirty files, remotes, stack, and `test_cmd`.
+- `orient "<repo-or-tool>" --ask "<task>"` and `warm`: resolves repositories locally (exact names bypass skip-list; fuzzy skips archives/backups; optional external `sem-find --` CLI fallback confined to projects root, skipped if not installed), auto-builds `~/.cache/agy/repo_intel/<repo>/skeleton.json`, ranks symbols and matching class methods by task keywords, grounds cited full paths against the skeleton, and reports branch, dirty files, remotes, stack, and `test_cmd`.
 - `service <unit> [--host <host>]`, `remote [unit] [--host <host>]`, `crash`, `git [repo]`, `repo [repo] [--refresh]`, and `eval`.
 
 **Hook gating:**
@@ -85,7 +85,7 @@ The orchestrator treats the frontier provider's prefix cache as a scarce resourc
 
 - Unix Domain Socket at `~/.config/agy/orchestrator.sock`, bound under `umask(0o077)` with `0600` permissions; lockfiles are never unlinked.
 - Newline-framed JSON IPC capped at `4 MiB` (avoids >64 KiB single-`recv` truncation), `5.0s` server request timeout, `60.0s` client response timeout, direct-connect-first RPC, and stale-socket recovery.
-- **Single VRAM cycle `pre_turn`:** runs gating (`noul_batch`) and `SkillRouter` inside one `active_session()` context window plus `FixLedger` lookup.
+- **Single VRAM cycle `pre_turn`:** runs gating (`noul_batch`, batched NLI entailment scoring returning `P(entailment) ∈ [0, 1]` in one forward pass) and `SkillRouter` inside one `active_session()` context window plus `FixLedger` lookup.
 - **Idle unload & auto-exit:** releases CUDA VRAM and exits after `AGY_IDLE_TIMEOUT` seconds (default `20s`), pausing exit while background `async_reindex` threads are active. `ORCH_GATE_MODE=lite` skips loading local NLI weights.
 - **Primary/fallback model routing:** OpenAI-compatible self-hosted SLM (`ornith-1.5-9b` default) is primary; local DeBERTa-v3-large NLI is the fallback. `OrnithClient._chat()` supports `max_input_chars` (default `1200`) and `system_prompt[:4000]`.
 - **Zero-quota handover (`agy_handover.py`):** streams `transcript.jsonl` (hydrating truncated entries from `transcript_full.jsonl`), strips tool dumps/thinking noise, redacts secrets *before* truncation, and summarizes via rolling chunks with deterministic no-LLM fallback. Saves briefs `0600` inside `0700` `~/.cache/agy/handovers/`.
@@ -107,7 +107,7 @@ The orchestrator treats the frontier provider's prefix cache as a scarce resourc
 
 ## 8. Telemetry & Optional Headless Modes
 
-- **Telemetry (`telemetry.py`):** fire-and-forget `0600` JSONL emitter (`~/.cache/agy/atlas_events.jsonl`, auto-rotated at `2 MiB`). Set `ATLAS_TELEMETRY=0` to disable (scoped via `setUpModule`/`tearDownModule` in unit tests).
+- **Telemetry (`telemetry.py`):** fire-and-forget `0600` JSONL emitter (`~/.cache/agy/atlas_events.jsonl`, auto-rotated at `2 MiB`) for **Atlas** (an optional local live-activity dashboard). Set `ATLAS_TELEMETRY=0` to disable (scoped via `setUpModule`/`tearDownModule` in unit tests).
 - **Zero-persistence:** prompts containing `mem0_bypass`, `zero_persistence`, or `do not log this session` suppress both retrieval and post-turn commits.
 - **Away detection:** checks semantic intent, `$XDG_RUNTIME_DIR/headless_away_mode` (or uid-owned `/tmp/headless_away_mode`), optional desktop DPMS state (skipped over SSH), and SSH env vars; supports an optional Discord away-mode bridge when installed.
 
@@ -117,9 +117,9 @@ The orchestrator treats the frontier provider's prefix cache as a scarce resourc
 
 | Metric | Before Tuning | After Tuning | Delta |
 |---|---|---|---|
-| Tool actions | 19 | 12 | **−37%** |
-| Redundant semantic lookups | >0 | 0 | Eliminated |
-| Raw `skeleton.json` reads | >0 | 0 | Eliminated |
+| Tool actions | 19 (12 cmds, 7 reads) | 12 (9 cmds, 3 reads) | **−37%** |
+| Redundant semantic lookups | 1 | 0 | Eliminated |
+| Raw `skeleton.json` reads | 1 (17 KB) | 0 | Eliminated |
 | Crashes (incl. simulated SLM outage) | 0 | 0 | — |
 | Deterministic fallback latency | — | 18 ms | — |
 
